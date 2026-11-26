@@ -430,6 +430,10 @@ def run():
         grade_all()
         write_report()
     best = select_best()
+    if best is not None:
+        json.dump({"w": best[0], "tau": best[1], "rule": "default unless a cell beats it with paired 95% CI > 0",
+                   "grid_w": C.GRID_W, "grid_tau": C.GRID_TAU, "grid_k": C.GRID_K, "maxtok_dev": C.MAXTOK_DEV},
+                  open(C.RUN_DIR / "selected.json", "w"), indent=1)
     if best is not None and best != (C.W0, C.TAU0):
         run_phase("D", S, best)
         grade_all()

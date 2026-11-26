@@ -22,6 +22,24 @@ That command:
 
 Progress and ETA are in `runs/day1/STATUS.md`. Stop with `kill -- -$(cat runs/day1.pid)`. Rerunning `bash run_day1.sh` resumes the run; it refuses to resume if the model, sampler settings, code or data changed (use another `RUN_NAME`). Every parameter can be overridden through an environment variable; see `ebcdlm/config.py`.
 
+## Day 2: trajectory collection with state snapshots, first value heads
+
+```bash
+bash run_day2.sh          # only after Day 1 has finished: it reads the baseline (w, tau) and BOS from runs/day1
+```
+
+| phase | what | time |
+|---|---|---|
+| smoke | real weights, tiny sizes: probe, refill, forced OOM recovery, stop + resume, rewards, shard consistency, tiny head training | ~10 min |
+| P | one config per GPU (`static:64, stream:64, stream:96, stream:128`): memory stress test at the worst-case context, 25 min of the Day-1 phase-C jobs on dev L4–5 (outputs compared with Day 1), throughput, PCA of hidden states | ~30 min |
+| G | training pool (original MATH train, levels 4–5, minus the 500 dev ids: ~3.8k prompts) × K=8, snapshots at blocks 0,1,2,4,6,9,13,19,27,40,58 (one step per prompt and block, shared by the K samples) | until done, 20 h, or 5 GB of snapshots |
+| R | rewards: math_verify (mandatory) is the primary grader | minutes |
+| T | value heads (a) BCE, (b) BCE + within-prompt ranking, (c) as (b) without hidden states; within-prompt AUC → **Gate 2** | ~30 min |
+
+`runs/day2/report.md` is the file to send back. Graceful stop: `touch runs/day2/STOP` (live rows finish, then rewards and heads run). Retrain on whatever is collected: `python -m ebcdlm.day2 train`.
+
+Each snapshot stores z_t, the self-conditioning input, the guided estimate, the estimate after score temperature (16 dims each), and the PCA-projected last hidden states. Each trajectory stores its token ids, so any hidden state can be recomputed later.
+
 Local tests (CPU, tiny random model from dlm24):
 
 ```bash
@@ -34,4 +52,7 @@ TINY_MODEL=../dlm24/tests/_tiny_model python -m pytest -q tests/
 - `ebcdlm/grading.py`: the `\boxed{}` answer plus Hendrycks normalisation, alongside math_verify. GSM8K also accepts the last number.
 - `ebcdlm/day1.py`: the orchestrator, with one worker per GPU.
 - `ebcdlm/report.py`: statistics and `report.md`.
+- `ebcdlm/stream.py`: `StreamSampler`, continuous batching (a finished row is replaced at the next block) with state snapshots and OOM recovery; same arithmetic as `BlockSampler`.
+- `ebcdlm/day2.py`, `cfg2.py`, `report2.py`: the Day-2 pipeline, settings (`D2_*` environment variables), report.
+- `ebcdlm/head.py`: snapshot loader, value head, training, within-prompt AUC.
 - `data/`: GSM8K test and train, MATH-500, the 12k MATH pool (PRM800K splits, disjoint from MATH-500), and `dev_ids.json`: 500 fixed dev ids from the original MATH train split, 100 per level. Later days must exclude these 500 from training prompts.
