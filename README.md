@@ -40,6 +40,21 @@ bash run_day2.sh          # only after Day 1 has finished: it reads the baseline
 
 Each snapshot stores z_t, the self-conditioning input, the guided estimate, the estimate after score temperature (16 dims each), and the PCA-projected last hidden states. Each trajectory stores its token ids, so any hidden state can be recomputed later.
 
+## Day 3: why did Gate 2 fail?
+
+```bash
+touch runs/day2/STOP      # if Day 2 is still collecting; wait until it has finished
+bash run_day3.sh
+```
+
+| phase | what | time |
+|---|---|---|
+| LP | ridge probes on the stored snapshots with prompt-centred features and targets (difficulty removed); the Day-2 heads re-scored; prompt-bootstrap CIs | CPU, minutes |
+| FH | for ~20k snapshots: recompute from tokens + stored z / self-cond (alignment check), full 3072-dim hidden states, clean-prefix state (last committed token, last committed block); probes on each | GPU, ~15 min |
+| BR | 100 mixed prompts per block b ∈ {4, 9, 19}: one correct and one wrong Day-2 trajectory cut after block b, M=8 continuations each → V(prefix); ΔV, within-prompt spread of V, the oracle pair AUC (lower bound of what any value head can reach), and whether heads and probes follow V | GPU, a few hours |
+
+`runs/day3/report.md` is the file to send back. `touch runs/day3/STOP` ends branching early.
+
 Local tests (CPU, tiny random model from dlm24):
 
 ```bash
