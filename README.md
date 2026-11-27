@@ -55,6 +55,28 @@ bash run_day3.sh
 
 `runs/day3/report.md` is the file to send back. `touch runs/day3/STOP` ends branching early.
 
+## Unattended 4-day queue
+
+```bash
+bash run_vacation.sh      # after Day 2 and Day 3 have finished
+```
+
+First a smoke run of every stage on real weights and data with tiny sizes (~30–40 min, in the foreground). If any stage fails, nothing starts. Then the queue runs in the background for 96 h (`ebcdlm/vac.py`, settings `ebcdlm/cfgv.py`):
+
+| hours | stage | what |
+|---|---|---|
+| 0–8 | pilot (Day-2 head b) | restore the state of Day-2 trajectories at blocks 4/9, step 4; move the clean estimate by +g / −g / random at two scales (calibrated once to ~5% / ~20% changed tokens); M=4 continuations with common random numbers; arm 0 must reproduce the original block |
+| 8–26 | br | MC value labels: (correct, wrong) trajectories of mixed prompts, prefixes at blocks 2/4/6/9/13, M=8 |
+| 26–32 | train 1 | prefix summaries; heads C1 (old architecture, MC target) and C2 (prefix head) on 1 GPU, labelling continues on the others |
+| 32–38 | pilot (new) | the same pilot panel for C1 and C2 of round 1 |
+| 38–50 | br, train 2 | more labels, retrain |
+| 50–56 | pilot (new) | C1 and C2 of round 2 |
+| 56–68 | search | early search on dev L4–5: oracle MC value (verifier + reference) and the best head as selector; fresh final rollout; compute vs best-of-N |
+| 68–86 | confirm | one follow-up chosen by pre-registered rules from the pilot of one checkpoint (`vac.decide`): guidance on MATH-500 / head as selector on MATH-500 / more pilot prompts never seen by any head / more labels if restoration is broken |
+| 86–96 | collect | resume the Day-2 collection |
+
+`runs/vac/report.md` is the file to send back, progress is in `runs/vac/STATUS.md`. After a restart, the same command resumes the queue. `touch runs/vac/STOP` stops it gracefully.
+
 Local tests (CPU, tiny random model from dlm24):
 
 ```bash
