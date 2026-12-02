@@ -53,9 +53,14 @@ def init_dist():
     rank, world, local = dist_info()
     if world > 1:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
         if torch.cuda.is_available():
             torch.cuda.set_device(local)
+            try:
+                dist.init_process_group(backend=backend, device_id=torch.device(f"cuda:{local}"))
+            except TypeError:
+                dist.init_process_group(backend=backend)
+        else:
+            dist.init_process_group(backend=backend)
     return rank, world, local
 
 
@@ -1016,25 +1021,25 @@ def parse_args():
     p.add_argument("--d3-dir", type=Path, default=V.D3_DIR)
     p.add_argument("--vac-dir", type=Path, default=V.RUNS / os.environ.get("VAC_SRC", "vac"))
     p.add_argument("--model-path", type=str, default=V.MODEL_PATH)
-    p.add_argument("--lora-r", type=int, default=16)
-    p.add_argument("--lora-alpha", type=float, default=32.0)
-    p.add_argument("--lora-dropout", type=float, default=0.05)
-    p.add_argument("--start-layer", type=int, default=0, help="first encoder layer to attach LoRA")
-    p.add_argument("--lr-lora", type=float, default=1e-4)
-    p.add_argument("--lr-head", type=float, default=5e-4)
-    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--lora-r", type=int, default=4)
+    p.add_argument("--lora-alpha", type=float, default=8.0)
+    p.add_argument("--lora-dropout", type=float, default=0.15)
+    p.add_argument("--start-layer", type=int, default=20, help="first encoder layer to attach LoRA")
+    p.add_argument("--lr-lora", type=float, default=5e-5)
+    p.add_argument("--lr-head", type=float, default=2e-4)
+    p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--bce-w", type=float, default=0.25)
     p.add_argument("--epochs-mc", type=int, default=4)
     p.add_argument("--epochs", type=int, default=3)
-    p.add_argument("--batch-pairs", type=int, default=4, help="pairs per GPU microbatch (= 2*bs sequences)")
-    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--batch-pairs", type=int, default=8, help="pairs per GPU microbatch (= 2*bs sequences)")
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--eval-bs", type=int, default=16)
     p.add_argument("--max-seq-len", type=int, default=2048)
-    p.add_argument("--mc-upsample", type=int, default=3)
-    p.add_argument("--max-bin-pairs", type=int, default=4)
+    p.add_argument("--mc-upsample", type=int, default=2)
+    p.add_argument("--max-bin-pairs", type=int, default=2)
     p.add_argument("--latent-clean-prob", type=float, default=0.25)
     p.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false", default=True)
-    p.add_argument("--stages", type=str, default="clean_mc,clean_all,latent_all")
+    p.add_argument("--stages", type=str, default="clean_mc,clean_all")
     p.add_argument("--n-boot", type=int, default=1000)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
@@ -1087,6 +1092,7 @@ def main():
             ref_h = model.encoder(model.encoder.embed_tokens(test_ids), position_ids=q[None],
                                   storage_positions=q, attn_mask=m.unsqueeze(1), cache=None, cache_mode=None).float()
 
+    args.start_layer = min(max(0, args.start_layer), max(0, len(model.encoder.layers) - 1))
     ebm = SigmaEBM(
         model, r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
         start_layer=args.start_layer, block=C2.BLOCK, with_latent=False, grad_ckpt=args.grad_ckpt,

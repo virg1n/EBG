@@ -246,3 +246,58 @@ def test_step1_train_eval_and_report_end_to_end(tmp_path):
     S1.write_report(out, res)
     rep = (out / "report.md").read_text(encoding="utf-8")
     assert "Gate 2 Comparison" in rep and "End-to-End Gradient Check" in rep
+
+
+@pytest.mark.parametrize("grad_ckpt", [False, True])
+def test_sigma_ebm_top_layers_only_skips_bottom_grad(grad_ckpt):
+    torch.manual_seed(4)
+    m = _MockSigma(vocab=64, h=32, ed=16, n_layers=3)
+    ebm = SigmaEBM(m, r=4, alpha=8.0, start_layer=2, block=8, with_latent=False, grad_ckpt=grad_ckpt)
+    assert len(ebm.lora_modules) == 6                                # only layer 2 (6 linears)
+    ebm.train()
+    ids = torch.randint(1, 64, (2, 16))
+    kv = torch.ones_like(ids, dtype=torch.bool)
+    ebm("clean", ids, kv).sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in ebm.named_parameters() if "lora_B" in n)
+    # Bottom layers (0, 1) have no LoRA and zero grads
+    assert not any(p.grad is not None for p in m.encoder.layers[0].parameters())
+    assert not any(p.grad is not None for p in m.encoder.layers[1].parameters())
+
+
+def test_prm_probe_scoring_and_report(tmp_path):
+    from ebcdlm import prm_probe as P
+
+    class _MockTok:
+        pad_token_id = 0
+        eos_token = "</s>"
+        padding_side = "right"
+
+        def __call__(self, text, add_special_tokens=True, truncation=False, max_length=2048):
+            toks = [1 if t == "\n\n" else (2 + (abs(hash(t)) % 20)) for t in text.replace("\n\n", " \n\n ").split()]
+            return types.SimpleNamespace(input_ids=toks[:max_length])
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "\n\n" if ids == [1] else "x"
+
+    class _MockPRM(nn.Module):
+        def forward(self, input_ids, attention_mask=None):
+            B, L = input_ids.shape
+            # Return higher positive logit when token sum is larger
+            val = input_ids.float().unsqueeze(-1)
+            logits = torch.cat([torch.zeros_like(val), val], dim=-1)
+            return types.SimpleNamespace(logits=logits)
+
+    items = [
+        {"uid": "u1", "blk": 2, "key": "k_pos", "question": "2+2?", "prefix_text": "step1\n\nstep2"},
+        {"uid": "u1", "blk": 2, "key": "k_neg", "question": "2+2?", "prefix_text": "bad"},
+    ]
+    maps = P.score_with_prm(_MockPRM(), _MockTok(), items, batch_size=2, device=torch.device("cpu"))
+    assert set(maps.keys()) == {"last", "min_step", "mean_step"}
+    assert all(("k_pos", 2) in m and ("k_neg", 2) in m for m in maps.values())
+    panel = {"mc_v": {("k_pos", 2): 0.9, ("k_neg", 2): 0.1},
+             "val_br_pairs": [("u1", 2, "k_pos", "k_neg")],
+             "val_mc_items": [("u1", 2, "k_pos", 0.9), ("u1", 2, "k_neg", 0.1)]}
+    res = {"prm_model": "mock-prm", "n_items": 2, "secs": 0.1,
+           "results": {a: S1.eval_branching_scores(m, panel, n_boot=50) for a, m in maps.items()}}
+    P.write_report(tmp_path, res)
+    assert "Zero-Shot Math PRM Probe" in (tmp_path / "report.md").read_text(encoding="utf-8")
