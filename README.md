@@ -113,3 +113,19 @@ All prompts are level 4 or 5. The reported accuracy is conditional on reaching b
 The uniform random sign baseline uses the exact average of both sign rewards.
 The fixed sign is chosen on train. `report.md` contains prompt-bootstrap confidence
 intervals, `policy.npz` contains the fitted selector and `result.json` the numeric results.
+
+## Step 1: LoRA-Sigma EBM (Gate 2 verifier + end-to-end latent EBM)
+
+Trains a pure-PyTorch LoRA adapter + `EnergyReadout` (+ `LatentBlockEmbedder`) on top of the 100%
+frozen Sigma-3B encoder using the existing Day-2 / Day-3 / Vac data (no new rollouts; < 250 MB disk).
+
+```bash
+bash run_step1.sh --smoke   # quick 1-2 min sanity check
+bash run_step1.sh           # full 4-GPU DDP run (~20-35 min): clean_mc, clean_all, latent_all
+```
+
+Outputs are written to `runs/step1/` (`report.md`, `metrics.json`, and trainable-only checkpoints
+`clean_mc.pt`, `clean_all.pt`, `latent_all.pt`, ~50-60 MB each). Evaluates on the exact same
+held-out validation split and branching pairs as `runs/vac/report.md` (reference `c1_r2 = 0.579`,
+oracle `≈ 0.857`, Gate 2 target `≥ 0.75`) plus an end-to-end gradient sanity check on
+`d(logit)/d(x_est)` and `d(logit)/d(z_t)`.
