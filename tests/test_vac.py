@@ -94,7 +94,8 @@ def test_restore_block_reproduces_and_intervenes(mt, tmp_path, monkeypatch):
     bs = BlockSampler(model, tok, steps=4, block=32)
     arms = [("0", 0.0), ("+g", 0.0), ("+g", 2.0), ("-g", 2.0), ("rnd", 2.0)]
     res = restore_block(bs, sc, [{"ids": ids + full[:64], "n_prompt": len(ids), "seed": 5, "blk": 2, "rseed": 1}],
-                        2, arms, w=3.0, tau=0.3)[0]
+                        2, arms, w=3.0, tau=0.3, state_features=True)[0]
+    assert len(res["features"]) == 8 + 3 * bs.ed + 2
     assert res["tokens"][0] == full[64:96]                  # arm 0 restores the original block exactly (fp32)
     assert res["tokens"][1] == full[64:96]                  # alpha 0 = no intervention
     assert res["tokens"][2] != res["tokens"][0] or res["tokens"][4] != res["tokens"][0]

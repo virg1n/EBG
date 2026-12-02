@@ -275,7 +275,8 @@ def worker(kind, spec_file, rank, world):
             if fresh:
                 rows = [{"ids": j["ids"], "n_prompt": j["n_prompt"], "seed": j["seed"], "blk": j["blk"], "rseed": j["item"]}
                         for j in fresh]
-                for j, r in zip(fresh, restore_block(bs, scorer, rows, spec["t_star"], arms, tap=tap, w=spec["w"], tau=spec["tau"])):
+                for j, r in zip(fresh, restore_block(bs, scorer, rows, spec["t_star"], arms, tap=tap, w=spec["w"], tau=spec["tau"],
+                                                     state_features=spec.get("state_features", False))):
                     res[j["item"]] = r
             for j in b:
                 r = res.get(j["item"])
@@ -287,7 +288,9 @@ def worker(kind, spec_file, rank, world):
                     if lab not in stored:          # a resumed item keeps the blocks of its first run
                         bw.buf.append({"key": f"{j['item']}|{lab}", "item": j["item"], "arm": lab, "alpha": a, "tokens": t,
                                        "agree0": float(np.mean([x == y for x, y in zip(t, t0)])),
-                                       "agree_orig": float(np.mean([x == y for x, y in zip(t, j["orig_block"])])),
+                                       "agree_orig": (float(np.mean([x == y for x, y in zip(t, j["orig_block"])]))
+                                                      if j.get("orig_block") else None),
+                                       **({"features": r["features"]} if lab == "0" and "features" in r else {}),
                                        "eos": cut is not None, "logit": r["logit"], "xnorm": r["xnorm"], "gnorm": r["gnorm"]})
                     if kind != "pilot":
                         continue

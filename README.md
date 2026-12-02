@@ -93,3 +93,23 @@ TINY_MODEL=../dlm24/tests/_tiny_model python -m pytest -q tests/
 - `ebcdlm/day2.py`, `cfg2.py`, `report2.py`: the Day-2 pipeline, settings (`D2_*` environment variables), report.
 - `ebcdlm/head.py`: snapshot loader, value head, training, within-prompt AUC.
 - `data/`: GSM8K test and train, MATH-500, the 12k MATH pool (PRM800K splits, disjoint from MATH-500), and `dev_ids.json`: 500 fixed dev ids from the original MATH train split, 100 per level. Later days must exclude these 500 from training prompts.
+## Paired sign-selection experiment
+
+On the same Linux server as the vacation run, launch `bash run_sign.sh` in tmux.
+It uses `runs/vac/heads_r2/c1.pt`, the Day-2 projection, baseline and model path.
+Outputs and worker logs are in `runs/sign_c1_r2/`. Re-run the same command to resume.
+For a separate short end-to-end check use
+`SIGN_RUN=sign_smoke bash run_sign.sh --train 8 --eval 6 --calibration 12 --repeats 2`.
+GPU selection uses the existing `GPUS` setting. Override the interpreter with `PYTHON`.
+
+The default run generates one fresh prefix per prompt, keeps prompts reaching block 9,
+and calibrates on 32 separate training prompts by comparing decoded blocks for opposite signs.
+A frozen C1 provides the direction at step 4. A ridge head learns two paired reward
+differences from 500 original MATH train prompts and two shared future seeds.
+Its inputs are pre-action pooled projected hidden states, clean estimates, noisy latents,
+and gradient features. It chooses between zero, positive and negative actions.
+Evaluation uses 200 original MATH test prompts from the PRM800K pool outside MATH-500.
+All prompts are level 4 or 5. The reported accuracy is conditional on reaching block 9.
+The uniform random sign baseline uses the exact average of both sign rewards.
+The fixed sign is chosen on train. `report.md` contains prompt-bootstrap confidence
+intervals, `policy.npz` contains the fitted selector and `result.json` the numeric results.

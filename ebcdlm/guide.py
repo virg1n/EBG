@@ -83,7 +83,8 @@ def summaries_from(hid, valid_len, n_prompt, block):
 
 # ------------------------------------------------------------------ restoration + intervention
 @torch.no_grad()
-def restore_block(smp, scorer, rows, t_star, arms, tap=None, w=3.0, tau=0.3, n_arms_rng=0):
+def restore_block(smp, scorer, rows, t_star, arms, tap=None, w=3.0, tau=0.3, n_arms_rng=0,
+                  state_features=False):
     """rows: dicts {ids, n_prompt, seed, blk, rseed}. arms: [(kind, alpha)] with kind in '0', '+g', '-g', 'rnd'.
     Restores block `blk` of every row, applies each arm at step t_star, finishes the block.
     Returns per row: {"tokens": [A][32], "logit": head logit at t*, "xnorm", "gnorm"}."""
@@ -141,6 +142,14 @@ def restore_block(smp, scorer, rows, t_star, arms, tap=None, w=3.0, tau=0.3, n_a
                     for r in range(B):
                         res[r]["logit"] = float(lg[r].detach())
                         res[r]["gnorm"] = float(g[r].norm())
+                    if state_features:
+                        # Available before choosing an action; no candidate tokens or outcomes.
+                        hp = (want["h"].detach().float() - scorer.pm) @ scorer.pc
+                        pieces = [hp.mean(1), eh.detach().mean(1), z.float().mean(1),
+                                  g.float().mean(1), lg.detach()[:, None],
+                                  g.flatten(1).norm(dim=1).float().log1p()[:, None]]
+                        for result, features in zip(res, torch.cat(pieces, dim=1).cpu().tolist()):
+                            result["features"] = features
                 xn = x64.flatten(1).norm(dim=1)
                 for r in range(B):
                     res[r]["xnorm"] = float(xn[r])
