@@ -265,7 +265,7 @@ class SigmaEBM(nn.Module):
                          "block": self.block, "with_latent": bool(with_latent)}
         self.lora_modules = attach_lora(self.base.encoder, r=r, alpha=alpha, dropout=dropout,
                                         targets=targets, start_layer=start_layer)
-        enable_grad_checkpointing(self.base.encoder, grad_ckpt, start_layer=start_layer)
+        enable_grad_checkpointing(self.base.encoder, grad_ckpt, start_layer=0 if with_latent else start_layer)
         dev = self.base.encoder.embed_tokens.weight.device
         self.readout = EnergyReadout(self.hidden_size, dropout=dropout).to(dev)
         with torch.no_grad():
@@ -283,7 +283,8 @@ class SigmaEBM(nn.Module):
             self.latent_in = None
 
     def set_grad_checkpointing(self, enabled: bool) -> None:
-        enable_grad_checkpointing(self.base.encoder, enabled, start_layer=self.lora_cfg["start_layer"])
+        sl = 0 if self.latent_in is not None else self.lora_cfg["start_layer"]
+        enable_grad_checkpointing(self.base.encoder, enabled, start_layer=sl)
 
     def ensure_latent(self) -> None:
         if self.latent_in is None:

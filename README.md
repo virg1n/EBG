@@ -129,3 +129,21 @@ Outputs are written to `runs/step1/` (`report.md`, `metrics.json`, and trainable
 held-out validation split and branching pairs as `runs/vac/report.md` (reference `c1_r2 = 0.579`,
 oracle `≈ 0.857`, Gate 2 target `≥ 0.75`) plus an end-to-end gradient sanity check on
 `d(logit)/d(x_est)` and `d(logit)/d(z_t)`.
+
+## 12-Hour 4-GPU Parallel RL Pilot
+
+Runs all 4 RL arms simultaneously (1× RTX 6000 Ada per arm, identical MATH L3–L5 prompt stream,
+verifiable `math_verify` rewards, < 300 MB disk total):
+
+- GPU 0 `score_grpo`: Frozen Sigma 3B + `LatentScoreHead` (`g_phi`), direct DDPM-GRPO
+- GPU 1 `ebm_grpo`: Frozen Sigma 3B + `ScalarEBMHead` (`dE_phi/dz_t`), direct 2nd-order DDPM-GRPO
+- GPU 2 `ebm_iter`: Frozen Sigma 3B + `SigmaEBM` (`dE_phi/dx_rec`), iterative on-policy Energy-RL
+- GPU 3 `sigma_lora_grpo`: Standard LoRA DDPM-GRPO directly on Sigma 3B (baseline)
+
+```bash
+bash run_rl_pilot.sh --smoke    # ~3 min end-to-end check of all 4 arms
+bash run_rl_pilot.sh            # 12-hour 4-GPU pilot (Phase 0 DDPM check + training + final eval)
+```
+
+Live comparison table and progress are continuously written to `runs/rl_pilot/report.md` and
+`runs/rl_pilot/STATUS.md`. Graceful stop: `touch runs/rl_pilot/STOP`.
