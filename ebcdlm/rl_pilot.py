@@ -712,7 +712,8 @@ def worker_arm(spec_file: str) -> None:
 
     def save_ckpt(name: str, step_idx: int, dev_acc: float) -> None:
         if arm in ("score_grpo", "ebm_grpo"):
-            sd = {k: v.detach().cpu().to(torch.bfloat16) for k, v in head.state_dict().items()}
+            # Keep small 2.6M heads in exact fp32 (~10 MB) so reload has zero bf16 gradient drift
+            sd = {k: v.detach().cpu().float() for k, v in head.state_dict().items()}
             extra = {"cfg": head.cfg}
         elif arm == "ebm_iter":
             sd = {k: v.to(torch.bfloat16) for k, v in ebm.trainable_state_dict().items()}

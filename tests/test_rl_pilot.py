@@ -281,3 +281,31 @@ def test_prompt_pools_strictly_disjoint_and_report_writer(tmp_path):
     rep = (tmp_path / "report.md").read_text(encoding="utf-8")
     for arm in RLP.ALL_ARMS:
         assert f"`{arm}`" in rep
+
+
+def test_eval_rl_summarize_and_report(tmp_path):
+    from ebcdlm import eval_rl as ERL
+
+    merged = {"ddpm_base": {}, "ebm_grpo": {}, "sigma_lora_grpo": {}}
+    for i in range(40):
+        k = f"p{i}|s0"
+        lv = 1 + (i % 5)
+        rb = int(i % 2 == 0)                                         # 50% base
+        re = 1 if i < 28 else 0                                      # 70% ebm
+        rl = 1 if i < 24 else 0                                      # 60% lora
+        for name, r in (("ddpm_base", rb), ("ebm_grpo", re), ("sigma_lora_grpo", rl)):
+            merged[name][k] = {"uid": f"p{i}", "sample": 0, "level": lv,
+                               "reward": r, "boxed": True, "n_tok": 400, "finished": True}
+    meta = {"ddpm_base": {"step": 0, "ckpt": "frozen"},
+            "ebm_grpo": {"step": 125, "ckpt": "best.pt"},
+            "sigma_lora_grpo": {"step": 75, "ckpt": "best.pt"}}
+    summ = ERL.summarize(merged, meta, n_boot=200)
+    assert abs(summ["models"]["ebm_grpo"]["vs_base"]["mean"] - 0.20) < 1e-9
+    assert abs(summ["models"]["ebm_grpo"]["vs_lora"]["mean"] - 0.10) < 1e-9
+    assert "L4-5" in summ["models"]["ebm_grpo"]["by_level"]
+
+    cfg = {"pilot_dir": str(tmp_path), "steps": 32, "w": 3.0, "tau": 0.5,
+           "max_new_tokens": 2048, "n_prompts": 40, "k": 1}
+    ERL.write_report(tmp_path, summ, cfg, 120.0)
+    rep = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Paired Full MATH-500 Evaluation" in rep and "+20.00pp" in rep and "L4-5" in rep
