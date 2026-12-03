@@ -147,3 +147,18 @@ bash run_rl_pilot.sh            # 12-hour 4-GPU pilot (Phase 0 DDPM check + trai
 
 Live comparison table and progress are continuously written to `runs/rl_pilot/report.md` and
 `runs/rl_pilot/STATUS.md`. Graceful stop: `touch runs/rl_pilot/STOP`.
+
+## Direction 1: On-Manifold Energy + Token/ELBO GRPO (4-Hour 2x2-GPU Pilot)
+
+Eliminates Gaussian noise (`nz`) REINFORCE variance by optimizing exact categorical token/ELBO
+log-likelihoods + analytical categorical KL on Sigma's `DDIM-32 (w=3.0, tau=0.3)` sampler:
+
+- GPUs 0–1 `ebm_logit_grpo`: 100% frozen Sigma 3B + `OnManifoldEnergyHead` (~2.9M, `fp32` ckpt)
+- GPUs 2–3 `sigma_lora_elbo_grpo`: Standard LoRA (`r=8`) Token/ELBO GRPO baseline on Sigma 3B
+
+```bash
+bash run_elbo_rl.sh --smoke     # ~3 min end-to-end check of both 2-GPU DDP arms
+bash run_elbo_rl.sh             # 4-hour pilot (~60 MB disk total)
+```
+
+Live comparison table: `runs/elbo_rl/report.md`. Graceful stop: `touch runs/elbo_rl/STOP`.

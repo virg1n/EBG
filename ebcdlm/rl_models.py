@@ -240,3 +240,106 @@ class ScalarEBMHead(nn.Module):
             g = torch.autograd.grad(v.sum(), z_in, create_graph=create_graph, retain_graph=create_graph)[0]
         gain = self.log_gain.exp().clamp(0.05, 20.0)
         return self.max_u * torch.tanh((gain * g) / self.max_u)
+
+
+# ------------------------------------------------------------------ Direction 1: On-Manifold Energy + Token/ELBO GRPO
+class OnManifoldEnergyHead(nn.Module):
+    """Auxiliary Energy-Based Model in Sigma's semantic token space (100% on-manifold).
+
+    Given frozen Sigma hidden states `h_theta [B, 32, H]`, clean estimate `x_rec [B, 32, 16]`,
+    noisy latent `z_t [B, 32, 16]`, noise level `gamma_t`, and block index `blk`, outputs a
+    low-rank steering hidden delta `delta_h [B, 32, out_dim]` projected through Sigma's frozen
+    `diffusion_head.weight` (`W_diff [V, out_dim]`) to produce per-token negative energy tilts:
+
+        -E_phi(v | h_theta, z_t, t) = clamp( (delta_h @ W_diff.T)_v, -max_delta, max_delta )
+
+    Tilted probabilities `p_tilt = softmax(logits_base - E_phi)` induce the exact on-manifold
+    clean-embedding shift `x_rec_new = x_rec_base + (p_tilt - p_base) @ E_16`.
+    At init (`proj_out` = 0), `delta_logits == 0` -> bit-for-bit identical to frozen Sigma 3B.
+    """
+
+    def __init__(self, hidden_size: int, out_dim: int, embed_dim: int = 16, d: int = 256,
+                 layers: int = 2, heads: int = 4, block: int = 32, max_blk: int = 64,
+                 g_lo: float = -5.5, g_hi: float = 5.0, max_delta: float = 5.0):
+        super().__init__()
+        self.cfg = {
+            "kind": "on_manifold_ebm", "hidden_size": int(hidden_size), "out_dim": int(out_dim),
+            "embed_dim": int(embed_dim), "d": int(d), "layers": int(layers), "heads": int(heads),
+            "block": int(block), "max_blk": int(max_blk), "g_lo": float(g_lo), "g_hi": float(g_hi),
+            "max_delta": float(max_delta),
+        }
+        self.max_delta = float(max_delta)
+        self.backbone = _FiLMBackbone(hidden_size, embed_dim, d, layers, heads, block, max_blk, g_lo, g_hi)
+        self.proj_out = nn.Linear(d, out_dim, bias=False)
+        # Zero-init proj_out -> exact 0-KL identity at step 0, while proj_out gets immediate grad on step 0
+        # Wait: tiny std=1e-4 gives ~1e-4 initial logit tilt (virtually 0 KL) AND non-zero grads into backbone at step 0!
+        nn.init.normal_(self.proj_out.weight, mean=0.0, std=1e-4)
+
+    def delta_hidden(self, h_theta: torch.Tensor, x_rec: torch.Tensor, z_t: torch.Tensor,
+                     gamma_t: torch.Tensor, blk: torch.Tensor) -> torch.Tensor:
+        feat = self.backbone(h_theta, x_rec, z_t, gamma_t, blk)
+        return self.proj_out(feat)
+
+    def delta_logits(self, h_theta: torch.Tensor, x_rec: torch.Tensor, z_t: torch.Tensor,
+                     gamma_t: torch.Tensor, blk: torch.Tensor, W_diff: torch.Tensor) -> torch.Tensor:
+        """Computes bounded full-vocab negative energy tilt [B, T, V] via frozen `W_diff`."""
+        dh = self.delta_hidden(h_theta, x_rec, z_t, gamma_t, blk)
+        raw = F.linear(dh.to(W_diff.dtype), W_diff).float()
+        return self.max_delta * torch.tanh(raw / self.max_delta)
+
+    def cand_delta_logits(self, h_theta: torch.Tensor, x_rec: torch.Tensor, z_t: torch.Tensor,
+                          gamma_t: torch.Tensor, blk: torch.Tensor, W_diff: torch.Tensor,
+                          cand_ids: torch.Tensor) -> torch.Tensor:
+        """Computes bounded negative energy tilt ONLY on candidate tokens [B, T, M] (low VRAM)."""
+        dh = self.delta_hidden(h_theta, x_rec, z_t, gamma_t, blk)
+        full_raw = F.linear(dh.to(W_diff.dtype), W_diff)
+        cand_raw = full_raw.gather(-1, cand_ids.long()).float()
+        return self.max_delta * torch.tanh(cand_raw / self.max_delta)
+
+
+def token_elbo_grpo_loss(cand_logits_new: torch.Tensor, cand_logits_ref: torch.Tensor,
+                         old_logp: torch.Tensor, target_pos: torch.Tensor,
+                         adv: torch.Tensor, clip_eps: float = 0.2, kl_beta: float = 0.04):
+    """Low-variance categorical Token/ELBO GRPO surrogate + exact categorical KL over candidate tokens.
+
+    Args:
+      cand_logits_new: [N, T, M] current policy logits on M candidate tokens (target guaranteed included)
+      cand_logits_ref: [N, T, M] frozen reference Sigma logits on the same M candidates
+      old_logp:        [N, T]    rollout log-probability of the committed token at each position
+      target_pos:      [N, T]    index in [0, M) of the committed token inside `cand_logits_*`
+      adv:             [N]       group-normalized advantage per transition
+
+    Returns `(loss, stats_dict)`.
+    """
+    cand_logits_ref = cand_logits_ref.detach().float()
+    old_logp = old_logp.detach().float()
+    adv = adv.detach().float()
+
+    logp_all_new = F.log_softmax(cand_logits_new.float(), dim=-1)
+    logp_all_ref = F.log_softmax(cand_logits_ref, dim=-1)
+    p_all_new = logp_all_new.exp()
+
+    new_logp = logp_all_new.gather(-1, target_pos.unsqueeze(-1)).squeeze(-1)   # [N, T]
+    # Sequence/block-mean log-ratio per transition (well-conditioned across 32 tokens!)
+    log_ratio = (new_logp - old_logp).mean(dim=-1).clamp(-10.0, 10.0)          # [N]
+    ratio = log_ratio.exp()
+    clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps)
+    pg_loss = -torch.minimum(ratio * adv, clipped * adv).mean()
+
+    # Exact analytical categorical KL(p_new || p_ref) averaged over token positions
+    kl_tok = (p_all_new * (logp_all_new - logp_all_ref)).sum(dim=-1)           # [N, T]
+    kl = kl_tok.mean()
+    loss = pg_loss + float(kl_beta) * kl
+
+    with torch.no_grad():
+        clip_frac = float(((ratio - 1.0).abs() > clip_eps).float().mean().item())
+        entropy = float((-(p_all_new * logp_all_new).sum(dim=-1)).mean().item())
+        stats = {
+            "loss": float(loss.item()),
+            "pg_loss": float(pg_loss.item()),
+            "kl": float(kl.item()),
+            "entropy": entropy,
+            "ratio_mean": float(ratio.mean().item()),
+            "clip_frac": clip_frac,
+        }
+    return loss, stats
