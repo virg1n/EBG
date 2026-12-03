@@ -162,3 +162,19 @@ bash run_elbo_rl.sh             # 4-hour pilot (~60 MB disk total)
 ```
 
 Live comparison table: `runs/elbo_rl/report.md`. Graceful stop: `touch runs/elbo_rl/STOP`.
+
+## 36-Hour 4-GPU Sigma-Specific RL Suite
+
+Runs 3 distinct frozen-Sigma-3B RL methods in parallel (< 100 MB disk total):
+
+- GPU 0 (36h) `renoise_rl`: RL per-token continuous partial re-noising + 8-step RePaint refinement (`PartialRenoisePolicy`)
+- GPUs 1–2 (36h, 2-GPU DDP) `z0_prior_rl`: Block-conditional initial-noise prior $z_0^{(b)} \sim \mathcal{N}(\mu_\phi, I)$ (`InitialNoisePolicy`)
+- GPU 3 (14h) `ebm_rest_em`: Positive-only ReST-EM on `OnManifoldEnergyHead` (fixes the `adv < 0` argmax collapse)
+
+```bash
+bash run_sigma_rl_suite.sh --smoke   # ~3 min end-to-end check of all 3 arms
+bash run_sigma_rl_suite.sh           # 36-hour run (reuses runs/elbo_rl/ddim_base.json if present)
+bash run_sigma_rl_suite.sh --status  # print live preliminary results anytime without disturbing the run
+```
+
+Live table: `runs/sigma_rl_suite/report.md` (updated every 30s). Graceful stop: `touch runs/sigma_rl_suite/STOP`.

@@ -343,3 +343,159 @@ def token_elbo_grpo_loss(cand_logits_new: torch.Tensor, cand_logits_ref: torch.T
             "clip_frac": clip_frac,
         }
     return loss, stats
+
+
+# ------------------------------------------------------------------ 36h Suite: ReST-EM, Partial Re-Noising, Initial-Noise RL
+def rest_em_token_loss(cand_logits_new: torch.Tensor, cand_logits_ref: torch.Tensor,
+                       target_pos: torch.Tensor, pos_weight: torch.Tensor,
+                       kl_beta: float = 0.05):
+    """Positive-only ReST-EM / advantage-weighted token likelihood + exact categorical KL.
+
+    Unlike GRPO with `adv < 0`, losing trajectories have `pos_weight = 0` so valid syntax/LaTeX
+    tokens are NEVER pushed down on argmax-decoded DDIM-32 rollouts, while KL over all transitions
+    keeps the energy head tightly anchored to frozen Sigma 3B.
+    """
+    cand_logits_ref = cand_logits_ref.detach().float()
+    pos_weight = pos_weight.detach().float().clamp_min(0.0)
+
+    logp_all_new = F.log_softmax(cand_logits_new.float(), dim=-1)
+    logp_all_ref = F.log_softmax(cand_logits_ref, dim=-1)
+    p_all_new = logp_all_new.exp()
+
+    new_logp = logp_all_new.gather(-1, target_pos.unsqueeze(-1)).squeeze(-1).mean(dim=-1)  # [N]
+    w_sum = pos_weight.sum()
+    nll = -(pos_weight * new_logp).sum() / w_sum.clamp_min(1e-6) if w_sum > 0 else new_logp.sum() * 0.0
+
+    kl = (p_all_new * (logp_all_new - logp_all_ref)).sum(dim=-1).mean()
+    loss = nll + float(kl_beta) * kl
+    with torch.no_grad():
+        entropy = float((-(p_all_new * logp_all_new).sum(dim=-1)).mean().item())
+        stats = {
+            "loss": float(loss.item()),
+            "nll": float(nll.item()),
+            "kl": float(kl.item()),
+            "entropy": entropy,
+            "pos_frac": float((pos_weight > 0).float().mean().item()),
+        }
+    return loss, stats
+
+
+class PartialRenoisePolicy(nn.Module):
+    """GPU 0 (`renoise_rl`): RL policy over continuous per-token partial re-noising gates m_j in (0, 1).
+
+    Input: final-step hidden states `h_final [B, T, H]`, 4D per-token trajectory geometry
+    `geom [B, T, 4]` = `[vel_late, vel_mid, entropy, -margin]`, and block index `blk [B]`.
+    Outputs Gaussian parameters `(mu [B, T], std [B, T])` for latent gate logits `a_j ~ N(mu_j, std_j^2)`,
+    mapped to continuous re-noising strength `m_j = sigmoid(a_j)`.
+    Initialized at `mu_0 = -2.5` (`m_j ≈ 0.076`) so step 0 starts cleanly at Sigma's DDIM-32 baseline.
+    """
+
+    def __init__(self, hidden_size: int, geom_dim: int = 4, d: int = 256, layers: int = 2,
+                 heads: int = 4, block: int = 32, max_blk: int = 64,
+                 init_mu: float = -2.5, init_std: float = 0.8):
+        super().__init__()
+        self.cfg = {
+            "kind": "partial_renoise", "hidden_size": int(hidden_size), "geom_dim": int(geom_dim),
+            "d": int(d), "layers": int(layers), "heads": int(heads), "block": int(block),
+            "max_blk": int(max_blk), "init_mu": float(init_mu), "init_std": float(init_std),
+        }
+        self.init_mu = float(init_mu)
+        self.init_std = float(init_std)
+        self.h_norm = nn.LayerNorm(hidden_size)
+        self.h_proj = nn.Linear(hidden_size, d)
+        self.g_proj = nn.Sequential(nn.LayerNorm(geom_dim), nn.Linear(geom_dim, d), nn.SiLU(), nn.Linear(d, d))
+        self.pos = nn.Parameter(torch.zeros(block, d))
+        self.blk_emb = nn.Embedding(max_blk, d)
+        self.blocks = nn.ModuleList([_SmoothAttnBlock(d, heads=heads) for _ in range(layers)])
+        self.final_norm = nn.LayerNorm(d)
+        self.mu_head = nn.Linear(d, 1)
+        self.logstd_head = nn.Linear(d, 1)
+        nn.init.normal_(self.mu_head.weight, mean=0.0, std=1e-3)
+        nn.init.constant_(self.mu_head.bias, self.init_mu)
+        nn.init.zeros_(self.logstd_head.weight)
+        nn.init.constant_(self.logstd_head.bias, math.log(self.init_std))
+
+    def forward(self, h_final: torch.Tensor, geom: torch.Tensor, blk: torch.Tensor):
+        """Returns `(mu [B, T], std [B, T])` for the 32 per-token continuous re-noising logits."""
+        T = h_final.shape[1]
+        x = (self.h_proj(self.h_norm(h_final.float())) + self.g_proj(geom.float())
+             + self.pos[:T][None] + self.blk_emb(blk.long().clamp(0, self.cfg["max_blk"] - 1))[:, None, :])
+        for layer in self.blocks:
+            x = layer(x)
+        x = self.final_norm(x)
+        mu = self.mu_head(x).squeeze(-1).clamp(-5.0, 3.0)
+        std = self.logstd_head(x).squeeze(-1).clamp(math.log(0.15), math.log(1.5)).exp()
+        return mu, std
+
+
+def renoise_grpo_loss(mu: torch.Tensor, std: torch.Tensor, action: torch.Tensor,
+                      old_logp: torch.Tensor, adv: torch.Tensor,
+                      init_mu: float = -2.5, init_std: float = 0.8,
+                      clip_eps: float = 0.2, kl_beta: float = 0.03, compute_pen: float = 0.005):
+    """Clipped GRPO + exact Gaussian KL to conservative prior N(init_mu, init_std^2) + compute penalty."""
+    action = action.detach().float()
+    old_logp = old_logp.detach().float()
+    adv = adv.detach().float()
+
+    var = std.pow(2)
+    new_logp = (-0.5 * ((action - mu).pow(2) / var + 2.0 * std.log() + math.log(2.0 * math.pi))).mean(dim=-1)
+    log_ratio = (new_logp - old_logp).clamp(-10.0, 10.0)
+    ratio = log_ratio.exp()
+    clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps)
+    pg_loss = -torch.minimum(ratio * adv, clipped * adv).mean()
+
+    v0 = float(init_std) ** 2
+    kl = (torch.log(torch.tensor(init_std, device=mu.device) / std)
+          + (var + (mu - init_mu).pow(2)) / (2.0 * v0) - 0.5).mean()
+    mean_gate = torch.sigmoid(mu).mean()
+    loss = pg_loss + float(kl_beta) * kl + float(compute_pen) * mean_gate
+    with torch.no_grad():
+        stats = {
+            "loss": float(loss.item()),
+            "pg_loss": float(pg_loss.item()),
+            "kl": float(kl.item()),
+            "mean_gate": float(mean_gate.item()),
+            "mean_std": float(std.mean().item()),
+            "ratio_mean": float(ratio.mean().item()),
+            "clip_frac": float(((ratio - 1.0).abs() > clip_eps).float().mean().item()),
+        }
+    return loss, stats
+
+
+class InitialNoisePolicy(nn.Module):
+    """GPUs 1-2 (`z0_prior_rl`): Block-conditional Gaussian prior N(mu_phi, I) for DDIM initial noise z_0.
+
+    Takes the clean hidden states of the previous committed block (or prompt tail for block 0)
+    `h_prev [B, T, H]` + valid mask `h_mask [B, T]` + block index `blk [B]`, and predicts the
+    mean shift `mu_phi [B, 32, 16]` for the next block's starting noise `z_0 = mu_phi + eps`, eps ~ N(0, I).
+    Sigma 3B and all 32 DDIM steps stay 100% frozen & untouched (1 Gaussian action per block).
+    """
+
+    def __init__(self, hidden_size: int, embed_dim: int = 16, d: int = 256, layers: int = 2,
+                 heads: int = 4, block: int = 32, max_blk: int = 64, max_mu: float = 1.0):
+        super().__init__()
+        self.cfg = {
+            "kind": "z0_prior", "hidden_size": int(hidden_size), "embed_dim": int(embed_dim),
+            "d": int(d), "layers": int(layers), "heads": int(heads), "block": int(block),
+            "max_blk": int(max_blk), "max_mu": float(max_mu),
+        }
+        self.max_mu = float(max_mu)
+        self.h_norm = nn.LayerNorm(hidden_size)
+        self.h_proj = nn.Linear(hidden_size, d)
+        self.pos = nn.Parameter(torch.zeros(block, d))
+        self.blk_emb = nn.Embedding(max_blk, d)
+        self.blocks = nn.ModuleList([_SmoothAttnBlock(d, heads=heads) for _ in range(layers)])
+        self.final_norm = nn.LayerNorm(d)
+        self.mu_head = nn.Linear(d, embed_dim)
+        nn.init.normal_(self.mu_head.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(self.mu_head.bias)
+
+    def forward(self, h_prev: torch.Tensor, h_mask: torch.Tensor, blk: torch.Tensor) -> torch.Tensor:
+        """h_prev: [B, T, H], h_mask: [B, T] bool (True=valid), blk: [B] -> mu_phi [B, T, 16]."""
+        T = h_prev.shape[1]
+        x = self.h_proj(self.h_norm(h_prev.float())) * h_mask.float().unsqueeze(-1)
+        x = x + self.pos[:T][None] + self.blk_emb(blk.long().clamp(0, self.cfg["max_blk"] - 1))[:, None, :]
+        for layer in self.blocks:
+            x = layer(x)
+        raw = self.mu_head(self.final_norm(x))
+        return self.max_mu * torch.tanh(raw / self.max_mu)
