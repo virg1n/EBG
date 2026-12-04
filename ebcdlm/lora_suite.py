@@ -980,9 +980,11 @@ def run_arm(args) -> None:
     math_pool = pools["math_l25"] if arm == "fewstep_distill" else pools["math_l35"]
     idx_mbpp = step * 8
     idx_math = step * 8
+    did_dev_eval = (best_step > 0)
 
     def _run_dev_eval(cur_step: int, cur_trajs: int) -> None:
-        nonlocal best_dev, best_step
+        nonlocal best_dev, best_step, did_dev_eval
+        did_dev_eval = True
         _write_phase(arm_dir, rank, "eval_dev", cur_step)
         ev = evaluate_panel_dist(
             smp_eval, panels["dev"], spec["add_bos"],
@@ -1154,8 +1156,8 @@ def run_arm(args) -> None:
         if step % eval_every == 0:
             _run_dev_eval(step, trajs_done)
 
-    # Ensure at least one dev eval before loading best.pt for final test eval
-    if best_step == 0:
+    # Ensure at least one dev eval before loading best.pt for final test eval (synced on ALL ranks!)
+    if not did_dev_eval:
         _run_dev_eval(step, trajs_done)
 
     # Save final latest checkpoint & load best.pt for final held-out test panel (MBPP test + HumanEval OOD + MATH-500)
@@ -1166,7 +1168,8 @@ def run_arm(args) -> None:
         }, latest_path)
     barrier()
 
-    if best_path.exists():
+    has_best = bool(gather_list(best_path.exists(), world)[0])
+    if has_best:
         ck_best = torch.load(best_path, map_location="cpu", weights_only=False)
         load_lora_state_dict(model.encoder, ck_best["lora"])
         eval_ckpt_step = int(ck_best.get("step", step))
