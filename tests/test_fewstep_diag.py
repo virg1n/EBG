@@ -4,7 +4,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ebcdlm.fewstep_diag import build_fewstep_configs, build_report
+from ebcdlm.fewstep_diag import _grade_chunk, build_fewstep_configs, build_report
+
+
+def test_grade_chunk_math500():
+    rows = [{"uid": "m/0", "gold": "42"}, {"uid": "m/1", "gold": "7"}]
+    texts = ["Therefore the answer is \\boxed{42}.", "No boxed answer here"]
+    res = _grade_chunk("math500", rows, texts, timeout=2.0)
+    assert res[0]["passed"] is True and res[0]["pass_frac"] == 1.0 and res[0]["syntax_ok"] is True
+    assert res[1]["passed"] is False and res[1]["pass_frac"] == 0.0 and res[1]["syntax_ok"] is False
 
 
 def test_fewstep_configs_full_and_smoke():

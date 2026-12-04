@@ -73,11 +73,12 @@ def _grade_chunk(ds_name: str, rows: list[dict], texts: list[str], timeout: floa
     if ds_name == "math500":
         out = []
         for r, txt in zip(rows, texts):
-            ok = bool(reward_of(r, txt) > 0.5)
+            res = reward_of(txt, r["gold"])
+            ok = bool(res["reward"])
             out.append({
                 "passed": ok,
                 "pass_frac": 1.0 if ok else 0.0,
-                "syntax_ok": True,
+                "syntax_ok": bool(res.get("boxed")),
                 "error": "" if ok else "wrong",
             })
         return out
