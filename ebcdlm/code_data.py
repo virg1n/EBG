@@ -20,8 +20,10 @@ from .data import DATA
 
 MBPP_URL = "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/mbpp.jsonl"
 HUMANEVAL_URL = "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz"
+APPS_TRAIN_URL = "https://huggingface.co/datasets/codeparrot/apps/resolve/main/train.jsonl"
 
 DATASET_FILES = ("mbpp_test", "mbpp_val", "mbpp_train", "humaneval")
+ALL_DATASET_FILES = DATASET_FILES + ("apps_train", "apps_val")
 
 
 def _write_jsonl(name: str, rows: list[dict]) -> Path:
@@ -87,6 +89,104 @@ def parse_humaneval_rows(raw_lines: list[dict]) -> list[dict]:
     return out
 
 
+def parse_apps_rows(raw_lines: list[dict], *, max_tests: int = 8, max_q_chars: int = 2400,
+                    max_io_chars: int = 4000, n_val: int = 150, seed: int = 42) -> dict[str, list[dict]]:
+    """Filters APPS introductory+interview problems into compact apps_train and apps_val splits."""
+    clean: list[dict] = []
+    for idx, r in enumerate(raw_lines):
+        diff = str(r.get("difficulty") or "").lower().strip()
+        if diff not in ("introductory", "interview"):
+            continue
+        q = str(r.get("question") or "").strip()
+        if not q or len(q) > max_q_chars:
+            continue
+        raw_io = r.get("input_output")
+        if not raw_io:
+            continue
+        try:
+            io_obj = json.loads(raw_io) if isinstance(raw_io, str) else raw_io
+        except Exception:
+            continue
+        if not isinstance(io_obj, dict):
+            continue
+        raw_in = io_obj.get("inputs") or []
+        raw_out = io_obj.get("outputs") or []
+        fn_name = str(io_obj.get("fn_name") or "").strip()
+        if not isinstance(raw_in, list) or not isinstance(raw_out, list):
+            continue
+        ins, outs = [], []
+        for inp, out in zip(raw_in, raw_out):
+            try:
+                if len(json.dumps(inp)) > max_io_chars or len(json.dumps(out)) > max_io_chars:
+                    continue
+            except Exception:
+                continue
+            ins.append(inp)
+            outs.append(out)
+            if len(ins) >= max_tests:
+                break
+        if not ins:
+            continue
+        pid = int(r.get("problem_id", r.get("id", idx)))
+        clean.append({
+            "uid": f"apps/{pid}",
+            "dataset": "apps",
+            "problem_id": pid,
+            "difficulty": diff,
+            "question": q,
+            "fn_name": fn_name,
+            "inputs": ins,
+            "outputs": outs,
+        })
+
+    clean.sort(key=lambda x: int(x["problem_id"]))
+    intro = [r for r in clean if r["difficulty"] == "introductory"]
+    inter = [r for r in clean if r["difficulty"] == "interview"]
+    rng = random.Random(seed)
+    rng.shuffle(intro)
+    val_rows = intro[:min(n_val, len(intro) // 3)] if len(intro) >= 3 else []
+    val_uids = {r["uid"] for r in val_rows}
+    train_rows = [r for r in clean if r["uid"] not in val_uids]
+    val_rows.sort(key=lambda x: int(x["problem_id"]))
+    train_rows.sort(key=lambda x: int(x["problem_id"]))
+    return {"apps_train": train_rows, "apps_val": val_rows}
+
+
+def _iter_apps_raw_lines() -> list[dict]:
+    """Downloads codeparrot/apps train.jsonl via HTTPS (with huggingface_hub fallback)."""
+    try:
+        req = urllib.request.Request(APPS_TRAIN_URL, headers={"User-Agent": "ebcdlm-code-diag/1.0"})
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            out = []
+            for raw_b in resp:
+                line = raw_b.decode("utf-8", errors="ignore").strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+            if out:
+                return out
+    except Exception:
+        pass
+    from huggingface_hub import hf_hub_download
+    local_p = hf_hub_download("codeparrot/apps", "train.jsonl", repo_type="dataset")
+    with open(local_p, encoding="utf-8") as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def ensure_apps(force: bool = False) -> dict[str, Path]:
+    """Ensures compact data/apps_train.jsonl & data/apps_val.jsonl exist (< 15 MB total)."""
+    paths = {k: DATA / f"{k}.jsonl" for k in ("apps_train", "apps_val")}
+    if not force and all(p.exists() and p.stat().st_size > 0 for p in paths.values()):
+        return paths
+    raw = _iter_apps_raw_lines()
+    splits = parse_apps_rows(raw)
+    for k, rows in splits.items():
+        _write_jsonl(k, rows)
+    return paths
+
+
 def ensure_datasets(force: bool = False) -> dict[str, Path]:
     """Downloads MBPP & HumanEval to data/ if missing (or when force=True). Offline-safe if present."""
     paths = {name: DATA / f"{name}.jsonl" for name in DATASET_FILES}
@@ -112,14 +212,17 @@ def ensure_datasets(force: bool = False) -> dict[str, Path]:
 
 
 def load_code_dataset(name: str, auto_download: bool = True) -> list[dict]:
-    """Loads one of ('mbpp_test', 'mbpp_val', 'mbpp_train', 'humaneval')."""
-    if name not in DATASET_FILES:
-        raise ValueError(f"Unknown code dataset {name!r}; expected one of {DATASET_FILES}")
+    """Loads one of ('mbpp_test', 'mbpp_val', 'mbpp_train', 'humaneval', 'apps_train', 'apps_val')."""
+    if name not in ALL_DATASET_FILES:
+        raise ValueError(f"Unknown code dataset {name!r}; expected one of {ALL_DATASET_FILES}")
     path = DATA / f"{name}.jsonl"
     if not path.exists() or path.stat().st_size == 0:
         if not auto_download:
             raise FileNotFoundError(f"Missing dataset {path}; run `python -m ebcdlm.code_data`")
-        ensure_datasets(force=False)
+        if name.startswith("apps_"):
+            ensure_apps(force=False)
+        else:
+            ensure_datasets(force=False)
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
@@ -149,11 +252,28 @@ def code_user_text(row: dict) -> str:
             "Return only the complete Python code inside a ```python ... ``` block.\n\n"
             f"```python\n{row['prompt']}```"
         )
+    if row["dataset"] == "apps":
+        fn_name = str(row.get("fn_name") or "").strip()
+        if fn_name:
+            return (
+                f"Solve the following Python programming problem by implementing the function `{fn_name}`.\n\n"
+                f"{row['question']}\n\n"
+                f"Return only the Python code inside a ```python ... ``` block."
+            )
+        return (
+            "Solve the following programming problem in Python 3. "
+            "Read input from standard input (stdin) and print the answer to standard output (stdout).\n\n"
+            f"{row['question']}\n\n"
+            "Return only the complete Python code inside a ```python ... ``` block."
+        )
     raise ValueError(f"Unsupported dataset: {row.get('dataset')!r}")
 
 
 if __name__ == "__main__":
+    import sys as _sys
     ps = ensure_datasets(force=False)
+    if "--with-apps" in _sys.argv:
+        ps.update(ensure_apps(force="--force" in _sys.argv))
     for k, p in ps.items():
         n_rows = len(load_code_dataset(k, auto_download=False))
         print(f"{k}: {n_rows} rows ({p.stat().st_size / 1024:.1f} KB)")

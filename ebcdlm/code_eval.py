@@ -15,7 +15,7 @@ _FENCE_OPEN_RE = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*)$", re.DOTALL | re
 _CODE_START_RE = re.compile(r"^(?:from\s+\S+\s+import|import\s+\S+|def\s+\w+|class\s+\w+|@)", re.MULTILINE)
 
 _RUNNER_SCRIPT = r"""
-import json, math, sys
+import io, json, math, sys
 
 try:
     import resource
@@ -23,6 +23,7 @@ except Exception:
     resource = None
 
 payload = json.load(sys.stdin)
+orig_stdin, orig_stdout = sys.stdin, sys.stdout
 mem_mb = int(payload.get("mem_mb") or 0)
 cpu_sec = int(payload.get("cpu_sec") or 0)
 if resource is not None:
@@ -43,9 +44,86 @@ if resource is not None:
         except Exception:
             pass
 
+mode = payload.get("mode") or "assert"
+code = payload["code"]
+
+def _norm_lines(s):
+    return [ln.strip() for ln in str(s).replace("\r\n", "\n").strip().splitlines() if ln.strip()]
+
+if mode == "apps_stdio":
+    ins = payload.get("inputs") or []
+    outs = payload.get("outputs") or []
+    n_total = len(ins)
+    n_passed = 0
+    first_err = ""
+    compiled = compile(code, "<gen>", "exec")
+    for inp, exp in zip(ins, outs):
+        inp_s = "\n".join(map(str, inp)) if isinstance(inp, list) else str(inp)
+        exp_s = "\n".join(map(str, exp)) if isinstance(exp, list) else str(exp)
+        buf = io.StringIO()
+        try:
+            sys.stdin = io.StringIO(inp_s)
+            sys.stdout = buf
+            exec(compiled, {"__name__": "__main__"})
+            got = buf.getvalue()
+            if _norm_lines(got) == _norm_lines(exp_s):
+                n_passed += 1
+            elif not first_err:
+                first_err = "WrongOutput"
+        except SystemExit:
+            got = buf.getvalue()
+            if _norm_lines(got) == _norm_lines(exp_s):
+                n_passed += 1
+            elif not first_err:
+                first_err = "WrongOutput"
+        except Exception as exc:
+            if not first_err:
+                first_err = f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.stdin = orig_stdin
+            sys.stdout = orig_stdout
+    orig_stdout.write(json.dumps({"n_passed": n_passed, "n_total": n_total, "error": first_err}) + "\n")
+    sys.exit(0)
+
+if mode == "apps_call":
+    ins = payload.get("inputs") or []
+    outs = payload.get("outputs") or []
+    fn_name = payload["entry_point"]
+    n_total = len(ins)
+    n_passed = 0
+    first_err = ""
+    ns = {}
+    try:
+        exec(compile(code, "<gen>", "exec"), ns)
+    except Exception as exc:
+        orig_stdout.write(json.dumps({"n_passed": 0, "n_total": n_total, "error": f"{type(exc).__name__}: {exc}"}) + "\n")
+        sys.exit(0)
+    fn = ns.get(fn_name)
+    if fn is None and "Solution" in ns and hasattr(ns["Solution"], fn_name):
+        try:
+            fn = getattr(ns["Solution"](), fn_name)
+        except Exception:
+            fn = None
+    if fn is None:
+        orig_stdout.write(json.dumps({"n_passed": 0, "n_total": n_total, "error": f"MissingEntryPoint: {fn_name}"}) + "\n")
+        sys.exit(0)
+    for inp, exp in zip(ins, outs):
+        try:
+            args = inp if isinstance(inp, list) else [inp]
+            res = fn(*args)
+            ok = (res == exp) or (isinstance(exp, list) and len(exp) == 1 and res == exp[0])
+            if ok:
+                n_passed += 1
+            elif not first_err:
+                first_err = "WrongOutput"
+        except Exception as exc:
+            if not first_err:
+                first_err = f"{type(exc).__name__}: {exc}"
+    orig_stdout.write(json.dumps({"n_passed": n_passed, "n_total": n_total, "error": first_err}) + "\n")
+    sys.exit(0)
+
 ns = {}
 setup_code = payload.get("setup_code") or ""
-code = payload["code"]
 tests = payload["tests"]
 entry_point = payload.get("entry_point")
 
@@ -187,11 +265,38 @@ def _build_tests_and_setup(row: dict) -> tuple[str, list[str], str | None, bool]
 
 def grade_code(row: dict, text: str, timeout: float = 2.0, mem_mb: int = 512) -> dict:
     """Executes extracted Python code against unit tests in an isolated subprocess."""
-    entry_point = row.get("entry_point")
-    prompt_prefix = row.get("prompt") if row["dataset"] == "humaneval" else None
+    ds = row["dataset"]
+    entry_point = row.get("entry_point") or row.get("fn_name") or None
+    prompt_prefix = row.get("prompt") if ds == "humaneval" else None
     code = extract_python_code(text, entry_point=entry_point, prompt_prefix=prompt_prefix)
-    setup_code, tests, ep, bind_cand = _build_tests_and_setup(row)
-    n_total = len(tests)
+
+    if ds == "apps":
+        ins = row.get("inputs") or []
+        outs = row.get("outputs") or []
+        n_total = len(ins)
+        fn_name = str(row.get("fn_name") or "").strip()
+        payload = {
+            "mode": "apps_call" if fn_name else "apps_stdio",
+            "code": code,
+            "entry_point": fn_name or None,
+            "inputs": ins,
+            "outputs": outs,
+            "mem_mb": int(mem_mb),
+            "cpu_sec": max(1, int(math.ceil(timeout))),
+        }
+    else:
+        setup_code, tests, ep, bind_cand = _build_tests_and_setup(row)
+        n_total = len(tests)
+        payload = {
+            "mode": "assert",
+            "setup_code": setup_code,
+            "code": code,
+            "tests": tests,
+            "entry_point": ep,
+            "bind_candidate": bind_cand,
+            "mem_mb": int(mem_mb),
+            "cpu_sec": max(1, int(math.ceil(timeout))),
+        }
 
     if not code.strip():
         return {
@@ -205,16 +310,6 @@ def grade_code(row: dict, text: str, timeout: float = 2.0, mem_mb: int = 512) ->
             "passed": False, "pass_frac": 0.0, "n_passed": 0, "n_total": n_total,
             "syntax_ok": False, "error": f"SyntaxError: {exc.msg}",
         }
-
-    payload = {
-        "setup_code": setup_code,
-        "code": code,
-        "tests": tests,
-        "entry_point": ep,
-        "bind_candidate": bind_cand,
-        "mem_mb": int(mem_mb),
-        "cpu_sec": max(1, int(math.ceil(timeout))),
-    }
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-c", _RUNNER_SCRIPT],
