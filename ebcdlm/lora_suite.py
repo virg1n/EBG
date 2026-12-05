@@ -1524,6 +1524,178 @@ def run_orchestrator(args) -> None:
         raise SystemExit(1)
 
 
+def run_eval_ckpt_worker(args) -> None:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    rank, world = int(args.rank), int(args.world)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model, tok = load_model(spec["model_path"], device)
+    attach_lora(model.encoder, r=int(spec["lora_r"]), alpha=float(spec["lora_alpha"]),
+                dropout=0.0, start_layer=int(spec["lora_start_layer"]))
+    ck = torch.load(spec["ckpt_path"], map_location="cpu", weights_only=False)
+    load_lora_state_dict(model.encoder, ck["lora"])
+
+    smp = BlockSampler(model, tok, steps=int(spec["steps"]), block=32, sampler="ddim",
+                       schedule="log_snr", check_finite=True)
+    panels = load_eval_panels(smoke=spec["smoke"], seed=spec["seed"])
+    panel = panels[spec["panel"]]
+
+    res_local: dict[str, dict[str, dict]] = {}
+    for ds_name, rows in panel.items():
+        mine = rows[rank::world]
+        p_ids = [encode(tok, prompt_text_of(r), spec["add_bos"]) for r in mine]
+        order = sorted(range(len(mine)), key=lambda i: len(p_ids[i]))
+        max_tok = spec["cap_math"] if ds_name.startswith("math") else spec["cap_code"]
+        ds_map: dict[str, dict] = {}
+        for s in range(0, len(order), spec["eval_bs"]):
+            idxs = order[s:s + spec["eval_bs"]]
+            bt_r = [mine[i] for i in idxs]
+            bt_p = [p_ids[i] for i in idxs]
+            bt_s = [noise_seed(r["uid"], 90000) for r in bt_r]
+            gen = generate_with_lora(smp, bt_p, bt_s, w=spec["w"], tau=spec["tau"],
+                                     max_new_tokens=max_tok, use_lora=True)
+            gds = grade_rows_mixed(bt_r, [g["text"] for g in gen], timeout=spec["exec_timeout"])
+            for r, g, gd in zip(bt_r, gen, gds):
+                ds_map[r["uid"]] = {
+                    "passed": int(bool(gd["passed"])),
+                    "pass_frac": float(gd["pass_frac"]),
+                    "syntax_ok": int(bool(gd["syntax_ok"])),
+                    "finished": int(bool(g["finished"])),
+                    "n_tokens": len(g["tokens"]),
+                }
+        res_local[ds_name] = ds_map
+
+    jdump(res_local, Path(spec["out_dir"]) / f"eval_ckpt_r{rank}.json")
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def run_eval_ckpt(args) -> None:
+    require_math_verify()
+    ensure_datasets(force=False)
+    ckpt = Path(args.ckpt).resolve()
+    if not ckpt.exists():
+        raise SystemExit(f"Checkpoint not found: {ckpt}")
+    out_dir = ckpt.parent.parent
+    base_path = Path(args.baselines) if args.baselines else (out_dir / "baselines.json")
+    baselines = jload(base_path, {})
+
+    ck_meta = torch.load(ckpt, map_location="cpu", weights_only=False)
+    ck_step = int(ck_meta.get("step", -1))
+    del ck_meta
+
+    gpus = _find_gpus()
+    t0 = time.time()
+    spec = {
+        "model_path": args.model_path,
+        "ckpt_path": str(ckpt),
+        "out_dir": str(out_dir),
+        "steps": int(args.steps),
+        "panel": args.panel,
+        "w": args.w,
+        "tau": args.tau,
+        "add_bos": args.add_bos,
+        "lora_r": args.lora_r,
+        "lora_alpha": args.lora_alpha,
+        "lora_start_layer": args.lora_start_layer,
+        "eval_bs": args.eval_bs,
+        "cap_code": args.cap_code,
+        "cap_math": args.cap_math,
+        "exec_timeout": args.exec_timeout,
+        "seed": args.seed,
+        "smoke": args.smoke,
+    }
+    sp_path = out_dir / f"eval_ddim{args.steps}.spec.json"
+    jdump(spec, sp_path)
+    log(f"[eval-ckpt] evaluating {ckpt.name} (st={ck_step}) at DDIM-{args.steps} on {len(gpus)} GPU(s)...")
+
+    procs = []
+    logs_dir = out_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    for r, g in enumerate(gpus):
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(g))
+        lf = open(logs_dir / f"eval_ddim{args.steps}.r{r}.log", "w", encoding="utf-8")
+        p = subprocess.Popen(
+            [sys.executable, "-m", "ebcdlm.lora_suite", "eval-ckpt-worker",
+             "--spec", str(sp_path), "--rank", str(r), "--world", str(len(gpus))],
+            cwd=str(V.ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT,
+        )
+        procs.append((p, lf, r))
+    for p, lf, r in procs:
+        code = p.wait()
+        lf.close()
+        if code != 0:
+            raise RuntimeError(f"eval-ckpt worker r{r} failed (exit {code})")
+
+    merged: dict[str, dict[str, dict]] = {}
+    for r in range(len(gpus)):
+        fp = out_dir / f"eval_ckpt_r{r}.json"
+        if fp.exists():
+            part = json.loads(fp.read_text(encoding="utf-8"))
+            for ds, mp in part.items():
+                merged.setdefault(ds, {}).update(mp)
+            fp.unlink(missing_ok=True)
+
+    base_key = f"ddim_{args.steps}"
+    base_panel = baselines.get(base_key, {}).get(args.panel, {})
+    base_per = base_panel.get("per_uid", {})
+
+    lines = [
+        f"# Paired Checkpoint Eval — `{ckpt.parent.name}/{ckpt.name}` (step {ck_step}) @ `DDIM-{args.steps}`",
+        "",
+        f"generated {time.strftime('%Y-%m-%d %H:%M:%S')} | elapsed {(time.time() - t0)/60:.1f} min | "
+        f"panel=`{args.panel}`, `w={args.w}`, `tau={args.tau}` | GPUs={len(gpus)}",
+        "",
+        f"| dataset | n | frozen `DDIM-{args.steps}` % | LoRA `DDIM-{args.steps}` % | Δ vs frozen [95% CI] | wins / losses | frac % | finished % |",
+        "|---|---:|---:|---:|---|---:|---:|---:|",
+    ]
+
+    all_c, all_b, all_g, all_f, all_fin = [], [], [], [], []
+    all_w = all_l = 0
+    for ds in sorted(merged):
+        mp = merged[ds]
+        bmp = base_per.get(ds, {})
+        uids = sorted(mp)
+        c_arr = [float(mp[u]["passed"]) for u in uids]
+        f_arr = [float(mp[u]["pass_frac"]) for u in uids]
+        fin_arr = [float(mp[u]["finished"]) for u in uids]
+        common = [u for u in uids if u in bmp]
+        b_arr = [float(bmp[u]["passed"]) for u in common]
+        c_cm = [float(mp[u]["passed"]) for u in common]
+        ci = paired_ci([c - b for c, b in zip(c_cm, b_arr)], common, 2000, seed=0) if common else None
+        w_ds = sum(1 for c, b in zip(c_cm, b_arr) if c > b)
+        l_ds = sum(1 for c, b in zip(c_cm, b_arr) if c < b)
+        b_acc_s = f"{100*np.mean(b_arr):.2f}" if b_arr else "—"
+        ci_s = f"{100*ci['mean']:+.2f}pp [{100*ci['lo']:+.2f}, {100*ci['hi']:+.2f}]" if ci else "—"
+        wl_s = f"+{w_ds} / -{l_ds}" if common else "—"
+        lines.append(
+            f"| `{ds}` | {len(uids)} | {b_acc_s} | **{100*np.mean(c_arr):.2f}** | "
+            f"{ci_s} | {wl_s} | {100*np.mean(f_arr):.1f} | {100*np.mean(fin_arr):.1f} |"
+        )
+        all_c.extend(c_cm)
+        all_b.extend(b_arr)
+        all_g.extend(f"{ds}:{u}" for u in common)
+        all_f.extend(f_arr)
+        all_fin.extend(fin_arr)
+        all_w += w_ds
+        all_l += l_ds
+
+    if all_c:
+        ci_all = paired_ci([c - b for c, b in zip(all_c, all_b)], all_g, 2000, seed=0)
+        lines.append(
+            f"| **`combined`** | {len(all_c)} | **{100*np.mean(all_b):.2f}** | **{100*np.mean(all_c):.2f}** | "
+            f"**{100*ci_all['mean']:+.2f}pp [{100*ci_all['lo']:+.2f}, {100*ci_all['hi']:+.2f}]** | "
+            f"+{all_w} / -{all_l} | {100*np.mean(all_f):.1f} | {100*np.mean(all_fin):.1f} |"
+        )
+
+    rep_path = out_dir / f"eval_{ckpt.parent.name}_ddim{args.steps}.md"
+    text = "\n".join(lines) + "\n"
+    _atomic_write(rep_path, text)
+    print("\n" + text)
+    log(f"[eval-ckpt] saved report to {rep_path}")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description="12-Hour 2x2-GPU LoRA Suite (fewstep_distill + diff_rft_dpo)")
     sub = p.add_subparsers(dest="cmd")
@@ -1566,11 +1738,41 @@ def main(argv=None) -> None:
     pa = sub.add_parser("worker-arm")
     pa.add_argument("--spec", required=True)
 
+    pe = sub.add_parser("eval-ckpt", help="Evaluate a saved LoRA checkpoint at any DDIM step count")
+    pe.add_argument("--ckpt", required=True)
+    pe.add_argument("--model-path", default=os.environ.get("MODEL_PATH", ""))
+    pe.add_argument("--baselines", default="")
+    pe.add_argument("--steps", type=int, default=32)
+    pe.add_argument("--panel", default="test", choices=("dev", "test"))
+    pe.add_argument("--w", type=float, default=3.0)
+    pe.add_argument("--tau", type=float, default=0.3)
+    pe.add_argument("--add-bos", action=argparse.BooleanOptionalAction, default=True)
+    pe.add_argument("--lora-r", type=int, default=16)
+    pe.add_argument("--lora-alpha", type=float, default=32.0)
+    pe.add_argument("--lora-start-layer", type=int, default=0)
+    pe.add_argument("--eval-bs", type=int, default=16)
+    pe.add_argument("--cap-code", type=int, default=512)
+    pe.add_argument("--cap-math", type=int, default=1024)
+    pe.add_argument("--exec-timeout", type=float, default=2.0)
+    pe.add_argument("--seed", type=int, default=1234)
+    pe.add_argument("--smoke", action="store_true")
+
+    pew = sub.add_parser("eval-ckpt-worker")
+    pew.add_argument("--spec", required=True)
+    pew.add_argument("--rank", type=int, required=True)
+    pew.add_argument("--world", type=int, required=True)
+
     args = p.parse_args(argv)
     if args.cmd == "phase0-worker":
         run_phase0_worker(args)
     elif args.cmd == "worker-arm":
         run_arm(args)
+    elif args.cmd == "eval-ckpt-worker":
+        run_eval_ckpt_worker(args)
+    elif args.cmd == "eval-ckpt":
+        if not args.model_path:
+            raise SystemExit("MODEL_PATH is required (pass --model-path or set MODEL_PATH)")
+        run_eval_ckpt(args)
     elif args.cmd == "run":
         if not args.model_path:
             raise SystemExit("MODEL_PATH is required (pass --model-path or set MODEL_PATH)")

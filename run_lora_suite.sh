@@ -94,5 +94,12 @@ export MODEL_PATH
 
 echo "[lora_suite] python: $PYTHON"
 echo "[lora_suite] model:  $MODEL_PATH"
+if [[ "${1:-}" == "--eval-ddim32" ]]; then
+  shift
+  "$PYTHON" -m ebcdlm.lora_suite eval-ckpt \
+    --ckpt "$RUNS_DIR/$LORA_RUN/diff_rft_dpo/best.pt" \
+    --steps 32 --panel test "$@"
+  exit 0
+fi
 LOG="$RUNS_DIR/$LORA_RUN.log"
 "$PYTHON" -m ebcdlm.lora_suite run --run-name "$LORA_RUN" "$@" 2>&1 | tee -a "$LOG"
