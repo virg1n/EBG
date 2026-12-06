@@ -333,7 +333,8 @@ def update_guided_reflow(smp_student: BlockSampler, opt: torch.optim.Optimizer,
                     xsc_in = None
                 else:
                     z_in = float(beta_tf) * z_ideal[:, k] + (1.0 - float(beta_tf)) * z_prev
-                    xsc_in = float(beta_tf) * x0 + (1.0 - float(beta_tf)) * xsc_prev
+                    # Always feed student's own detached self-conditioning (never leak clean x0!)
+                    xsc_in = xsc_prev
 
                 gamma_k = smp_student.grid[k:k + 1]
                 with torch.enable_grad():
@@ -536,6 +537,12 @@ def run_ddp_worker(args) -> None:
 
     t0 = time.time()
     base_file = out_dir / "baselines.json"
+    if not base_file.exists() and not spec["smoke"]:
+        cand_bl = V.RUNS / "reflow_distill" / "baselines.json"
+        if rank == 0 and cand_bl.exists() and cand_bl.resolve() != base_file.resolve():
+            shutil.copy2(cand_bl, base_file)
+            log(f"[phase 0] reused cached baselines from {cand_bl}")
+        barrier()
     if not base_file.exists():
         if rank == 0:
             log(f"[phase 0] measuring frozen ddim8_w1_t1, ddim16_w3_t03, ddim32_w3_t03 on {world} GPU(s)...")
@@ -667,8 +674,8 @@ def run_ddp_worker(args) -> None:
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
 
-        # Smooth scheduled sampling: 0.8 -> 0.0 over first `anneal_steps` (200) -> 100% on-policy student unroll!
-        beta_tf = max(0.0, 0.8 * (1.0 - step / max(1.0, float(spec["anneal_steps"]))))
+        # Pure Rectified Flow along z_ideal(k) by default (beta_tf=1.0 prevents k=8 token-mismatch blowup)
+        beta_tf = float(spec.get("beta_tf", 1.0))
 
         t_step = time.time()
         n_half = 1 if spec["smoke"] else 2                                     # 4 prompts/GPU = 16 prompts global
@@ -815,7 +822,7 @@ def run_orchestrator(args) -> None:
         "lr_min": args.lr_min,
         "warmup_steps": 2 if args.smoke else args.warmup_steps,
         "cosine_steps": 4 if args.smoke else args.cosine_steps,
-        "anneal_steps": 2 if args.smoke else args.anneal_steps,
+        "beta_tf": args.beta_tf,
         "x_weight": args.x_weight,
         "kl_weight": args.kl_weight,
         "max_steps": 2 if args.smoke else args.max_steps,
@@ -862,11 +869,11 @@ def main(argv=None) -> None:
     pr.add_argument("--lora-r", type=int, default=32)
     pr.add_argument("--lora-alpha", type=float, default=64.0)
     pr.add_argument("--lora-start-layer", type=int, default=0)
-    pr.add_argument("--lr-max", type=float, default=1.5e-4)
-    pr.add_argument("--lr-min", type=float, default=1.5e-5)
+    pr.add_argument("--lr-max", type=float, default=6e-5)
+    pr.add_argument("--lr-min", type=float, default=6e-6)
     pr.add_argument("--warmup-steps", type=int, default=30)
     pr.add_argument("--cosine-steps", type=int, default=2500)
-    pr.add_argument("--anneal-steps", type=int, default=200)
+    pr.add_argument("--beta-tf", type=float, default=1.0)
     pr.add_argument("--x-weight", type=float, default=2.0)
     pr.add_argument("--kl-weight", type=float, default=0.5)
     pr.add_argument("--max-steps", type=int, default=3000)
