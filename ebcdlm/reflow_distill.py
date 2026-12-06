@@ -537,12 +537,12 @@ def run_ddp_worker(args) -> None:
 
     t0 = time.time()
     base_file = out_dir / "baselines.json"
-    if not base_file.exists() and not spec["smoke"]:
+    if rank == 0 and not base_file.exists() and not spec["smoke"]:
         cand_bl = V.RUNS / "reflow_distill" / "baselines.json"
-        if rank == 0 and cand_bl.exists() and cand_bl.resolve() != base_file.resolve():
+        if cand_bl.exists() and cand_bl.resolve() != base_file.resolve():
             shutil.copy2(cand_bl, base_file)
             log(f"[phase 0] reused cached baselines from {cand_bl}")
-        barrier()
+    barrier()
     if not base_file.exists():
         if rank == 0:
             log(f"[phase 0] measuring frozen ddim8_w1_t1, ddim16_w3_t03, ddim32_w3_t03 on {world} GPU(s)...")
