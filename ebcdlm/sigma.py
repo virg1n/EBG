@@ -49,7 +49,7 @@ def _checkpoint_tensors(path, prefixes):
     return out
 
 
-def load_model(path, device, dtype=None):
+def load_model(path, device, dtype=None, allow_distilled=False):
     """Returns (model, tokenizer); the model is frozen, in eval mode, on `device`."""
     from transformers import AutoConfig, AutoModel, AutoTokenizer
     device = torch.device(device)
@@ -96,7 +96,8 @@ def load_model(path, device, dtype=None):
     if "gamma_bounds.endpoint_values" in ckpt:
         got = torch.stack(list(model.gamma_bounds())).float().cpu()
         assert torch.allclose(got, ckpt["gamma_bounds.endpoint_values"].float(), atol=1e-4), got
-    assert getattr(model.config, "native_family", None) is None, "distilled variants are not supported"
+    if not allow_distilled:
+        assert getattr(model.config, "native_family", None) is None, "distilled variants are not supported"
     return model, tok
 
 
@@ -119,7 +120,7 @@ def build_prompt(tok, user_text, enable_thinking=False):
 class BlockSampler:
     def __init__(self, model, tok, steps=32, block=32, sampler="ddim", schedule="log_snr", time_rho=7.0,
                  check_finite=False):
-        assert sampler in ("ddim", "ddpm")
+        assert sampler in ("ddim", "ddpm", "fresh_x0")
         self.model, self.tok = model, tok
         self.steps, self.block, self.sampler = int(steps), int(block), sampler
         self.device = model.diffusion_head.weight.device
@@ -232,6 +233,12 @@ class BlockSampler:
                         nz = torch.randn(z.shape, device=self.device, dtype=z.dtype, generator=generator)
                     z = ((1.0 - c) * (alpha_sq_s / alpha_sq_t).sqrt() * z + c * alpha_s * x64
                          + (c * (1.0 - alpha_sq_s)).clamp(min=0).sqrt() * nz)
+                elif self.sampler == "fresh_x0":
+                    if noise == "per_row":
+                        nz = self._row_noise([seeds[r] for r in alive], block_idx, step=i)
+                    else:
+                        nz = torch.randn(z.shape, device=self.device, dtype=z.dtype, generator=generator)
+                    z = alpha_s * x64 + sigma_s * nz
                 else:
                     z = alpha_s * x64 + sigma_s * eps
             # bookkeeping per row
