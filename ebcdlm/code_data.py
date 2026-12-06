@@ -21,9 +21,10 @@ from .data import DATA
 MBPP_URL = "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/mbpp.jsonl"
 HUMANEVAL_URL = "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz"
 APPS_TRAIN_URL = "https://huggingface.co/datasets/codeparrot/apps/resolve/main/train.jsonl"
+APPS_TEST_URL = "https://huggingface.co/datasets/codeparrot/apps/resolve/main/test.jsonl"
 
 DATASET_FILES = ("mbpp_test", "mbpp_val", "mbpp_train", "humaneval")
-ALL_DATASET_FILES = DATASET_FILES + ("apps_train", "apps_val")
+ALL_DATASET_FILES = DATASET_FILES + ("apps_train", "apps_val", "apps_test")
 
 
 def _write_jsonl(name: str, rows: list[dict]) -> Path:
@@ -152,10 +153,10 @@ def parse_apps_rows(raw_lines: list[dict], *, max_tests: int = 8, max_q_chars: i
     return {"apps_train": train_rows, "apps_val": val_rows}
 
 
-def _iter_apps_raw_lines() -> list[dict]:
-    """Downloads codeparrot/apps train.jsonl via HTTPS (with huggingface_hub fallback)."""
+def _iter_apps_raw_lines(split_file: str = "train.jsonl", url: str = APPS_TRAIN_URL) -> list[dict]:
+    """Downloads codeparrot/apps {split_file} via HTTPS (with huggingface_hub fallback)."""
     try:
-        req = urllib.request.Request(APPS_TRAIN_URL, headers={"User-Agent": "ebcdlm-code-diag/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "ebcdlm-code-diag/1.0"})
         with urllib.request.urlopen(req, timeout=240) as resp:
             out = []
             for raw_b in resp:
@@ -170,7 +171,7 @@ def _iter_apps_raw_lines() -> list[dict]:
     except Exception:
         pass
     from huggingface_hub import hf_hub_download
-    local_p = hf_hub_download("codeparrot/apps", "train.jsonl", repo_type="dataset")
+    local_p = hf_hub_download("codeparrot/apps", split_file, repo_type="dataset")
     with open(local_p, encoding="utf-8") as f:
         return [json.loads(ln) for ln in f if ln.strip()]
 
@@ -180,11 +181,24 @@ def ensure_apps(force: bool = False) -> dict[str, Path]:
     paths = {k: DATA / f"{k}.jsonl" for k in ("apps_train", "apps_val")}
     if not force and all(p.exists() and p.stat().st_size > 0 for p in paths.values()):
         return paths
-    raw = _iter_apps_raw_lines()
+    raw = _iter_apps_raw_lines("train.jsonl", APPS_TRAIN_URL)
     splits = parse_apps_rows(raw)
     for k, rows in splits.items():
         _write_jsonl(k, rows)
     return paths
+
+
+def ensure_apps_test(force: bool = False) -> Path:
+    """Ensures compact data/apps_test.jsonl (strictly unseen codeparrot/apps test split) exists."""
+    path = DATA / "apps_test.jsonl"
+    if not force and path.exists() and path.stat().st_size > 0:
+        return path
+    raw = _iter_apps_raw_lines("test.jsonl", APPS_TEST_URL)
+    rows = parse_apps_rows(raw, n_val=0)["apps_train"]
+    for r in rows:
+        r["uid"] = f"apps_test/{r['problem_id']}"
+    _write_jsonl("apps_test", rows)
+    return path
 
 
 def ensure_datasets(force: bool = False) -> dict[str, Path]:
@@ -219,7 +233,9 @@ def load_code_dataset(name: str, auto_download: bool = True) -> list[dict]:
     if not path.exists() or path.stat().st_size == 0:
         if not auto_download:
             raise FileNotFoundError(f"Missing dataset {path}; run `python -m ebcdlm.code_data`")
-        if name.startswith("apps_"):
+        if name == "apps_test":
+            ensure_apps_test(force=False)
+        elif name.startswith("apps_"):
             ensure_apps(force=False)
         else:
             ensure_datasets(force=False)
@@ -274,6 +290,8 @@ if __name__ == "__main__":
     ps = ensure_datasets(force=False)
     if "--with-apps" in _sys.argv:
         ps.update(ensure_apps(force="--force" in _sys.argv))
+    if "--with-apps-test" in _sys.argv:
+        ps["apps_test"] = ensure_apps_test(force="--force" in _sys.argv)
     for k, p in ps.items():
         n_rows = len(load_code_dataset(k, auto_download=False))
         print(f"{k}: {n_rows} rows ({p.stat().st_size / 1024:.1f} KB)")

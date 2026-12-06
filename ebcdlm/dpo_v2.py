@@ -39,7 +39,7 @@ import torch.distributed as dist
 
 from . import cfgv as V
 from . import data as D
-from .code_data import ensure_apps, ensure_datasets, load_code_dataset, sample_code_rows
+from .code_data import ensure_apps, ensure_apps_test, ensure_datasets, load_code_dataset, sample_code_rows
 from .day1 import _find_gpus, encode, log, noise_seed
 from .day2 import require_math_verify
 from .ebm import attach_lora, lora_disabled, set_lora_enabled
@@ -841,6 +841,161 @@ def run_orchestrator(args) -> None:
         raise SystemExit(rc)
 
 
+def run_eval_apps_test_worker(args) -> None:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    rank, world = int(args.rank), int(args.world)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model, tok = load_model(spec["model_path"], device)
+    attach_lora(model.encoder, r=int(spec["lora_r"]), alpha=float(spec["lora_alpha"]),
+                dropout=0.0, start_layer=int(spec["lora_start_layer"]))
+    ck = torch.load(spec["ckpt_path"], map_location="cpu", weights_only=False)
+    load_lora_state_dict(model.encoder, ck["lora"])
+
+    all_rows = {r["uid"]: r for r in load_code_dataset("apps_test", auto_download=False)}
+    rows = [all_rows[u] for u in spec["uids"]]
+    mine = rows[rank::world]
+    p_ids = [encode(tok, prompt_text_of(r), spec["add_bos"]) for r in mine]
+    order = sorted(range(len(mine)), key=lambda i: len(p_ids[i]))
+
+    res_local: dict[str, dict[str, dict]] = {}
+    for steps in (16, 32):
+        smp = BlockSampler(model, tok, steps=steps, block=32, sampler="ddim", schedule="log_snr", check_finite=True)
+        for mode_label, use_lora in ((f"frozen_ddim_{steps}", False), (f"lora_ddim_{steps}", True)):
+            mp: dict[str, dict] = {}
+            for s in range(0, len(order), spec["eval_bs"]):
+                idxs = order[s:s + spec["eval_bs"]]
+                bt_r = [mine[i] for i in idxs]
+                bt_p = [p_ids[i] for i in idxs]
+                bt_s = [noise_seed(r["uid"], 90000) for r in bt_r]
+                gen = generate_with_lora(smp, bt_p, bt_s, w=spec["w"], tau=spec["tau"],
+                                         max_new_tokens=spec["cap_code"], use_lora=use_lora)
+                gds = grade_rows_mixed(bt_r, [g["text"] for g in gen], timeout=spec["exec_timeout"])
+                for r, g, gd in zip(bt_r, gen, gds):
+                    mp[r["uid"]] = {
+                        "difficulty": r["difficulty"],
+                        "passed": int(bool(gd["passed"])),
+                        "pass_frac": float(gd["pass_frac"]),
+                        "syntax_ok": int(bool(gd["syntax_ok"])),
+                        "finished": int(bool(g["finished"])),
+                    }
+            res_local[mode_label] = mp
+        log(f"[eval-apps-test r{rank}] finished DDIM-{steps} (frozen + LoRA)")
+
+    jdump(res_local, Path(spec["out_dir"]) / f"eval_apps_test_r{rank}.json")
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def run_eval_apps_test(args) -> None:
+    ensure_apps_test(force=False)
+    ckpt = Path(args.ckpt).resolve()
+    if not ckpt.exists():
+        raise SystemExit(f"Checkpoint not found: {ckpt}")
+    out_dir = ckpt.parent
+    ck_meta = torch.load(ckpt, map_location="cpu", weights_only=False)
+    ck_step = int(ck_meta.get("step", -1))
+    del ck_meta
+
+    rows_all = load_code_dataset("apps_test", auto_download=False)
+    intro = [r for r in rows_all if r["difficulty"] == "introductory"]
+    inter = [r for r in rows_all if r["difficulty"] == "interview"]
+    n_intro = 4 if args.smoke else min(int(args.n_intro), len(intro))
+    n_inter = 4 if args.smoke else min(int(args.n_inter), len(inter))
+    selected = sample_code_rows(intro, n_intro, args.seed) + sample_code_rows(inter, n_inter, args.seed + 1)
+
+    gpus = _find_gpus()
+    t0 = time.time()
+    spec = {
+        "model_path": args.model_path,
+        "ckpt_path": str(ckpt),
+        "out_dir": str(out_dir),
+        "uids": [r["uid"] for r in selected],
+        "w": args.w,
+        "tau": args.tau,
+        "add_bos": args.add_bos,
+        "lora_r": args.lora_r,
+        "lora_alpha": args.lora_alpha,
+        "lora_start_layer": args.lora_start_layer,
+        "eval_bs": 4 if args.smoke else args.eval_bs,
+        "cap_code": 128 if args.smoke else args.cap_code,
+        "exec_timeout": args.exec_timeout,
+    }
+    sp_path = out_dir / "eval_apps_test.spec.json"
+    jdump(spec, sp_path)
+    log(f"[eval-apps-test] evaluating frozen vs {ckpt.name} (st={ck_step}) on {len(selected)} unseen apps_test "
+        f"({n_intro} intro + {n_inter} interview) across {len(gpus)} GPU(s)...")
+
+    logs_dir = out_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    procs = []
+    for r, g in enumerate(gpus):
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(g))
+        lf = open(logs_dir / f"eval_apps_test.r{r}.log", "w", encoding="utf-8")
+        p = subprocess.Popen(
+            [sys.executable, "-m", "ebcdlm.dpo_v2", "eval-apps-test-worker",
+             "--spec", str(sp_path), "--rank", str(r), "--world", str(len(gpus))],
+            cwd=str(V.ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT,
+        )
+        procs.append((p, lf, r))
+    for p, lf, r in procs:
+        code = p.wait()
+        lf.close()
+        if code != 0:
+            raise RuntimeError(f"eval-apps-test worker r{r} failed (exit {code})")
+
+    merged: dict[str, dict[str, dict]] = {}
+    for r in range(len(gpus)):
+        fp = out_dir / f"eval_apps_test_r{r}.json"
+        if fp.exists():
+            part = json.loads(fp.read_text(encoding="utf-8"))
+            for mk, mp in part.items():
+                merged.setdefault(mk, {}).update(mp)
+            fp.unlink(missing_ok=True)
+
+    lines = [
+        f"# Strictly Unseen `apps_test` Paired Eval — `{ckpt.parent.name}/{ckpt.name}` (step {ck_step})",
+        "",
+        f"generated {time.strftime('%Y-%m-%d %H:%M:%S')} | elapsed {(time.time() - t0)/60:.1f} min | "
+        f"n={len(selected)} ({n_intro} introductory + {n_inter} interview) | `w={args.w}`, `tau={args.tau}`, `cap={spec['cap_code']}`",
+        "",
+        "| mode | split | n | frozen % | LoRA v2 % | Δ vs frozen [95% CI] | wins / losses | frac % (base→v2) | syntax ok % | fin % |",
+        "|---|---|---:|---:|---:|---|---:|---|---:|---:|",
+    ]
+    for steps in (16, 32):
+        bm = merged[f"frozen_ddim_{steps}"]
+        lm = merged[f"lora_ddim_{steps}"]
+        for sp_name, pred in (("introductory", lambda d: d == "introductory"),
+                              ("interview", lambda d: d == "interview"),
+                              ("all", lambda d: True)):
+            uids = sorted(u for u in bm if u in lm and pred(bm[u]["difficulty"]))
+            if not uids:
+                continue
+            b_arr = [float(bm[u]["passed"]) for u in uids]
+            l_arr = [float(lm[u]["passed"]) for u in uids]
+            ci = paired_ci([l - b for l, b in zip(l_arr, b_arr)], uids, 2000, seed=0)
+            w_n = sum(1 for l, b in zip(l_arr, b_arr) if l > b)
+            l_n = sum(1 for l, b in zip(l_arr, b_arr) if l < b)
+            bf = 100.0 * float(np.mean([bm[u]["pass_frac"] for u in uids]))
+            lf_v = 100.0 * float(np.mean([lm[u]["pass_frac"] for u in uids]))
+            syn = 100.0 * float(np.mean([lm[u]["syntax_ok"] for u in uids]))
+            fin = 100.0 * float(np.mean([lm[u]["finished"] for u in uids]))
+            b_s = f"**{100*np.mean(b_arr):.2f}**" if sp_name == "all" else f"{100*np.mean(b_arr):.2f}"
+            l_s = f"**{100*np.mean(l_arr):.2f}**"
+            ci_s = f"**{_fmt_ci(ci)}**" if sp_name == "all" else _fmt_ci(ci)
+            lines.append(
+                f"| `DDIM-{steps}` | `{sp_name}` | {len(uids)} | {b_s} | {l_s} | {ci_s} | "
+                f"+{w_n} / -{l_n} | {bf:.1f} → {lf_v:.1f} | {syn:.1f} | {fin:.1f} |"
+            )
+
+    rep_path = out_dir / "eval_apps_test.md"
+    txt = "\n".join(lines) + "\n"
+    _atomic_write(rep_path, txt)
+    print("\n" + txt)
+    log(f"[eval-apps-test] saved report to {rep_path}")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description="24-Hour 4-GPU DDP Diffusion-DPO + RFT v2")
     sub = p.add_subparsers(dest="cmd")
@@ -881,9 +1036,37 @@ def main(argv=None) -> None:
     pw = sub.add_parser("worker")
     pw.add_argument("--spec", required=True)
 
+    pe = sub.add_parser("eval-apps-test", help="Paired frozen vs LoRA eval on unseen apps_test (DDIM-16 & DDIM-32)")
+    pe.add_argument("--ckpt", required=True)
+    pe.add_argument("--model-path", default=os.environ.get("MODEL_PATH", ""))
+    pe.add_argument("--n-intro", type=int, default=150)
+    pe.add_argument("--n-inter", type=int, default=100)
+    pe.add_argument("--w", type=float, default=3.0)
+    pe.add_argument("--tau", type=float, default=0.3)
+    pe.add_argument("--add-bos", action=argparse.BooleanOptionalAction, default=True)
+    pe.add_argument("--lora-r", type=int, default=16)
+    pe.add_argument("--lora-alpha", type=float, default=32.0)
+    pe.add_argument("--lora-start-layer", type=int, default=0)
+    pe.add_argument("--eval-bs", type=int, default=16)
+    pe.add_argument("--cap-code", type=int, default=512)
+    pe.add_argument("--exec-timeout", type=float, default=2.0)
+    pe.add_argument("--seed", type=int, default=1234)
+    pe.add_argument("--smoke", action="store_true")
+
+    pew = sub.add_parser("eval-apps-test-worker")
+    pew.add_argument("--spec", required=True)
+    pew.add_argument("--rank", type=int, required=True)
+    pew.add_argument("--world", type=int, required=True)
+
     args = p.parse_args(argv)
     if args.cmd == "worker":
         run_ddp_worker(args)
+    elif args.cmd == "eval-apps-test-worker":
+        run_eval_apps_test_worker(args)
+    elif args.cmd == "eval-apps-test":
+        if not args.model_path:
+            raise SystemExit("MODEL_PATH is required (pass --model-path or set MODEL_PATH)")
+        run_eval_apps_test(args)
     elif args.cmd == "run":
         if not args.model_path:
             raise SystemExit("MODEL_PATH is required (pass --model-path or set MODEL_PATH)")

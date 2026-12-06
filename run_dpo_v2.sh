@@ -97,6 +97,18 @@ export MODEL_PATH
 echo "[dpo_v2] python: $PYTHON"
 echo "[dpo_v2] model:  $MODEL_PATH"
 
+if [[ "${1:-}" == "--eval-apps-test" ]]; then
+  shift
+  if [[ ! -s data/apps_test.jsonl ]]; then
+    echo "[dpo_v2] fetching compact unseen data/apps_test.jsonl..."
+    HF_HUB_OFFLINE=0 "$PYTHON" -m ebcdlm.code_data --with-apps-test
+  fi
+  export HF_HUB_OFFLINE=1
+  "$PYTHON" -m ebcdlm.dpo_v2 eval-apps-test \
+    --ckpt "$RUNS_DIR/$DPO2_RUN/best.pt" "$@"
+  exit 0
+fi
+
 # Fetch compact APPS + MBPP + HumanEval JSONLs once if missing (needs network only on first run)
 if [[ ! -s data/apps_train.jsonl || ! -s data/apps_val.jsonl ]]; then
   echo "[dpo_v2] preparing MBPP + HumanEval + APPS compact JSONLs under data/..."
