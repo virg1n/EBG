@@ -184,7 +184,8 @@ def distill_final_loss(logits_s: torch.Tensor, y_target: torch.Tensor,
 def diffusion_dpo_rft_loss(l_pos_theta: torch.Tensor, l_pos_ref: torch.Tensor,
                            l_neg_theta: torch.Tensor, l_neg_ref: torch.Tensor,
                            weights: torch.Tensor | None = None,
-                           *, beta: float = 1.0, rft_weight: float = 0.25) -> tuple[torch.Tensor, dict]:
+                           *, beta: float = 1.0, rft_weight: float = 0.25,
+                           dpo_weight: float = 1.0) -> tuple[torch.Tensor, dict]:
     """Rao-Blackwellized Diffusion-DPO loss + RFT positive denoising anchor (no REINFORCE, no adv<0 collapse).
 
     Lower denoising CE loss = higher log-likelihood:
@@ -192,14 +193,14 @@ def diffusion_dpo_rft_loss(l_pos_theta: torch.Tensor, l_pos_ref: torch.Tensor,
       delta_neg = l_neg_theta - l_neg_ref  (want positive: model shifts mass away from y^-)
       margin    = -beta * (delta_pos - delta_neg)
       L_dpo     = -logsigmoid(margin)
-      L_total   = L_dpo + rft_weight * l_pos_theta
+      L_total   = dpo_weight * L_dpo + rft_weight * l_pos_theta
     """
     delta_pos = l_pos_theta.float() - l_pos_ref.detach().float()
     delta_neg = l_neg_theta.float() - l_neg_ref.detach().float()
     margin = -float(beta) * (delta_pos - delta_neg)
     dpo_per = -F.logsigmoid(margin)
     rft_per = l_pos_theta.float()
-    per_row = dpo_per + float(rft_weight) * rft_per
+    per_row = float(dpo_weight) * dpo_per + float(rft_weight) * rft_per
     if weights is not None:
         w = weights.float()
         w_sum = w.sum().clamp(min=1e-6)

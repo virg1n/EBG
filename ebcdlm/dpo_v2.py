@@ -160,6 +160,7 @@ def update_diff_rft_dpo_v2(smp: BlockSampler, opt: torch.optim.Optimizer,
                            pairs: list[dict], world: int, *,
                            n_blocks_per_pair: int = 3, m_timesteps: int = 2,
                            beta: float = 1.0, rft_weight: float = 0.25,
+                           dpo_weight: float = 1.0,
                            p_selfcond: float = 0.5, late_prob: float = 0.75,
                            grad_accum: int = 4, max_seq_len: int = 2048,
                            rng_seed: int = 0) -> dict:
@@ -251,7 +252,7 @@ def update_diff_rft_dpo_v2(smp: BlockSampler, opt: torch.optim.Optimizer,
                 wt = torch.tensor([it["w"]], dtype=torch.float32, device=dev)
                 loss, st = diffusion_dpo_rft_loss(
                     l_pol[0:1], l_ref[0:1], l_pol[1:2], l_ref[1:2],
-                    weights=wt, beta=beta, rft_weight=rft_weight,
+                    weights=wt, beta=beta, rft_weight=rft_weight, dpo_weight=dpo_weight,
                 )
                 ((loss * it["w"]) / len(chunk)).backward()
                 del c_pol, kv_pol, lg_pol
@@ -845,7 +846,8 @@ def run_eval_apps_test_worker(args) -> None:
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
     rank, world = int(args.rank), int(args.world)
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    model, tok = load_model(spec["model_path"], device)
+    model, tok = load_model(spec["model_path"], device,
+                            allow_distilled=bool(spec.get("allow_distilled", False)))
     attach_lora(model.encoder, r=int(spec["lora_r"]), alpha=float(spec["lora_alpha"]),
                 dropout=0.0, start_layer=int(spec["lora_start_layer"]))
     ck = torch.load(spec["ckpt_path"], map_location="cpu", weights_only=False)
@@ -857,10 +859,13 @@ def run_eval_apps_test_worker(args) -> None:
     p_ids = [encode(tok, prompt_text_of(r), spec["add_bos"]) for r in mine]
     order = sorted(range(len(mine)), key=lambda i: len(p_ids[i]))
 
+    sampler = str(spec.get("sampler", "ddim"))
+    steps_list = [int(s) for s in spec.get("steps_list", [16, 32])]
     res_local: dict[str, dict[str, dict]] = {}
-    for steps in (16, 32):
-        smp = BlockSampler(model, tok, steps=steps, block=32, sampler="ddim", schedule="log_snr", check_finite=True)
-        for mode_label, use_lora in ((f"frozen_ddim_{steps}", False), (f"lora_ddim_{steps}", True)):
+    for steps in steps_list:
+        smp = BlockSampler(model, tok, steps=steps, block=32, sampler=sampler,
+                           schedule="log_snr", check_finite=True)
+        for mode_label, use_lora in ((f"frozen_{sampler}_{steps}", False), (f"lora_{sampler}_{steps}", True)):
             mp: dict[str, dict] = {}
             for s in range(0, len(order), spec["eval_bs"]):
                 idxs = order[s:s + spec["eval_bs"]]
@@ -879,7 +884,7 @@ def run_eval_apps_test_worker(args) -> None:
                         "finished": int(bool(g["finished"])),
                     }
             res_local[mode_label] = mp
-        log(f"[eval-apps-test r{rank}] finished DDIM-{steps} (frozen + LoRA)")
+        log(f"[eval-apps-test r{rank}] finished {sampler}-{steps} (frozen + LoRA)")
 
     jdump(res_local, Path(spec["out_dir"]) / f"eval_apps_test_r{rank}.json")
     del model
@@ -905,6 +910,8 @@ def run_eval_apps_test(args) -> None:
     n_inter = 4 if args.smoke else min(int(args.n_inter), len(inter))
     selected = sample_code_rows(intro, n_intro, args.seed) + sample_code_rows(inter, n_inter, args.seed + 1)
 
+    sampler = str(args.sampler)
+    steps_list = [int(x.strip()) for x in str(args.steps_list).split(",") if x.strip()]
     gpus = _find_gpus()
     t0 = time.time()
     spec = {
@@ -912,6 +919,9 @@ def run_eval_apps_test(args) -> None:
         "ckpt_path": str(ckpt),
         "out_dir": str(out_dir),
         "uids": [r["uid"] for r in selected],
+        "sampler": sampler,
+        "steps_list": steps_list,
+        "allow_distilled": bool(args.allow_distilled),
         "w": args.w,
         "tau": args.tau,
         "add_bos": args.add_bos,
@@ -924,8 +934,8 @@ def run_eval_apps_test(args) -> None:
     }
     sp_path = out_dir / "eval_apps_test.spec.json"
     jdump(spec, sp_path)
-    log(f"[eval-apps-test] evaluating frozen vs {ckpt.name} (st={ck_step}) on {len(selected)} unseen apps_test "
-        f"({n_intro} intro + {n_inter} interview) across {len(gpus)} GPU(s)...")
+    log(f"[eval-apps-test] evaluating frozen vs {ckpt.name} (st={ck_step}, {sampler} {steps_list}) "
+        f"on {len(selected)} unseen apps_test ({n_intro} intro + {n_inter} interview) across {len(gpus)} GPU(s)...")
 
     logs_dir = out_dir / "logs"
     logs_dir.mkdir(exist_ok=True)
@@ -958,14 +968,17 @@ def run_eval_apps_test(args) -> None:
         f"# Strictly Unseen `apps_test` Paired Eval — `{ckpt.parent.name}/{ckpt.name}` (step {ck_step})",
         "",
         f"generated {time.strftime('%Y-%m-%d %H:%M:%S')} | elapsed {(time.time() - t0)/60:.1f} min | "
-        f"n={len(selected)} ({n_intro} introductory + {n_inter} interview) | `w={args.w}`, `tau={args.tau}`, `cap={spec['cap_code']}`",
+        f"n={len(selected)} ({n_intro} introductory + {n_inter} interview) | "
+        f"sampler=`{sampler}` {steps_list}, `w={args.w}`, `tau={args.tau}`, `cap={spec['cap_code']}`",
         "",
         "| mode | split | n | frozen % | LoRA v2 % | Δ vs frozen [95% CI] | wins / losses | frac % (base→v2) | syntax ok % | fin % |",
         "|---|---|---:|---:|---:|---|---:|---|---:|---:|",
     ]
-    for steps in (16, 32):
-        bm = merged[f"frozen_ddim_{steps}"]
-        lm = merged[f"lora_ddim_{steps}"]
+    summary_rows: list[dict] = []
+    for steps in steps_list:
+        mode_lbl = f"DDIM-{steps}" if sampler == "ddim" else f"{sampler}-{steps}"
+        bm = merged[f"frozen_{sampler}_{steps}"]
+        lm = merged[f"lora_{sampler}_{steps}"]
         for sp_name, pred in (("introductory", lambda d: d == "introductory"),
                               ("interview", lambda d: d == "interview"),
                               ("all", lambda d: True)):
@@ -981,17 +994,31 @@ def run_eval_apps_test(args) -> None:
             lf_v = 100.0 * float(np.mean([lm[u]["pass_frac"] for u in uids]))
             syn = 100.0 * float(np.mean([lm[u]["syntax_ok"] for u in uids]))
             fin = 100.0 * float(np.mean([lm[u]["finished"] for u in uids]))
-            b_s = f"**{100*np.mean(b_arr):.2f}**" if sp_name == "all" else f"{100*np.mean(b_arr):.2f}"
-            l_s = f"**{100*np.mean(l_arr):.2f}**"
+            b_m = 100.0 * float(np.mean(b_arr))
+            l_m = 100.0 * float(np.mean(l_arr))
+            b_s = f"**{b_m:.2f}**" if sp_name == "all" else f"{b_m:.2f}"
+            l_s = f"**{l_m:.2f}**"
             ci_s = f"**{_fmt_ci(ci)}**" if sp_name == "all" else _fmt_ci(ci)
             lines.append(
-                f"| `DDIM-{steps}` | `{sp_name}` | {len(uids)} | {b_s} | {l_s} | {ci_s} | "
+                f"| `{mode_lbl}` | `{sp_name}` | {len(uids)} | {b_s} | {l_s} | {ci_s} | "
                 f"+{w_n} / -{l_n} | {bf:.1f} → {lf_v:.1f} | {syn:.1f} | {fin:.1f} |"
             )
+            summary_rows.append({
+                "mode": mode_lbl, "split": sp_name, "n": len(uids),
+                "frozen_acc": b_m / 100.0, "lora_acc": l_m / 100.0,
+                "ci": ci, "wins": w_n, "losses": l_n,
+                "frozen_frac": bf / 100.0, "lora_frac": lf_v / 100.0,
+                "syntax_ok": syn / 100.0, "finished": fin / 100.0,
+            })
 
     rep_path = out_dir / "eval_apps_test.md"
     txt = "\n".join(lines) + "\n"
     _atomic_write(rep_path, txt)
+    _atomic_jdump({
+        "arm": ckpt.parent.name, "ckpt": str(ckpt), "step": ck_step,
+        "sampler": sampler, "steps_list": steps_list, "w": args.w, "tau": args.tau,
+        "n_selected": len(selected), "rows": summary_rows, "ts": time.time(),
+    }, out_dir / "eval_apps_test.json")
     print("\n" + txt)
     log(f"[eval-apps-test] saved report to {rep_path}")
 
@@ -1036,9 +1063,12 @@ def main(argv=None) -> None:
     pw = sub.add_parser("worker")
     pw.add_argument("--spec", required=True)
 
-    pe = sub.add_parser("eval-apps-test", help="Paired frozen vs LoRA eval on unseen apps_test (DDIM-16 & DDIM-32)")
+    pe = sub.add_parser("eval-apps-test", help="Paired frozen vs LoRA eval on unseen apps_test")
     pe.add_argument("--ckpt", required=True)
     pe.add_argument("--model-path", default=os.environ.get("MODEL_PATH", ""))
+    pe.add_argument("--sampler", default="ddim", choices=("ddim", "fresh_x0"))
+    pe.add_argument("--steps-list", default="16,32")
+    pe.add_argument("--allow-distilled", action="store_true")
     pe.add_argument("--n-intro", type=int, default=150)
     pe.add_argument("--n-inter", type=int, default=100)
     pe.add_argument("--w", type=float, default=3.0)

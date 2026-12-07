@@ -85,6 +85,35 @@ fi
 PYTHON=$selected
 echo "[dpo_models] python: $PYTHON"
 
+if [[ "${1:-}" == "--eval-apps-test" ]]; then
+  shift
+  if [[ ! -s data/apps_test.jsonl ]]; then
+    echo "[dpo_models] fetching compact unseen data/apps_test.jsonl..."
+    HF_HUB_OFFLINE=0 "$PYTHON" -m ebcdlm.code_data --with-apps-test
+  fi
+  export HF_HUB_OFFLINE=1
+  found_any=0
+  nfe8_ckpt="$RUNS_DIR/$MODELS_RUN/distill_nfe8_dpo/best.pt"
+  base_ckpt="$RUNS_DIR/$MODELS_RUN/sigma_base_dpo/best.pt"
+  if [[ -s "$nfe8_ckpt" ]]; then
+    found_any=1
+    "$PYTHON" -m ebcdlm.dpo_v2 eval-apps-test \
+      --ckpt "$nfe8_ckpt" --model-path "$NFE8_MODEL_PATH" \
+      --allow-distilled --sampler fresh_x0 --steps-list 8 --w 1.0 --tau 1.0 "$@"
+  fi
+  if [[ -s "$base_ckpt" ]]; then
+    found_any=1
+    "$PYTHON" -m ebcdlm.dpo_v2 eval-apps-test \
+      --ckpt "$base_ckpt" --model-path "$BASE_MODEL_PATH" \
+      --sampler ddim --steps-list 16,32 --w 3.0 --tau 0.3 "$@"
+  fi
+  if [[ "$found_any" -eq 0 ]]; then
+    echo "[dpo_models] ERROR: no best.pt found under $RUNS_DIR/$MODELS_RUN/{distill_nfe8_dpo,sigma_base_dpo}" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 # Swap models cleanly if either target model is missing (delete old instruct first to free ~6 GB)
 if [[ ! -s "$NFE8_MODEL_PATH/config.json" || ! -s "$BASE_MODEL_PATH/config.json" ]]; then
   if [[ -d "$OLD_INSTRUCT_PATH" ]]; then
